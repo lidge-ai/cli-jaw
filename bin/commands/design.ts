@@ -116,7 +116,14 @@ try {
             if (!id) die('page-id required');
             const paths = localPathsForPage(id);
             const editor = option('editor') ?? process.env['VISUAL'] ?? process.env['EDITOR'] ?? 'open';
-            spawn(editor, [paths.pageDir], { stdio: 'ignore', detached: true }).unref();
+            const child = spawn(editor, [paths.pageDir], { stdio: 'ignore', detached: true });
+            // A missing editor surfaces as an async 'error' event; unhandled, it crashes with a stack trace.
+            const launchError = await new Promise<Error | null>(resolve => {
+                child.once('error', resolve);
+                child.once('spawn', () => resolve(null));
+            });
+            if (launchError) die(`could not launch editor '${editor}': ${launchError.message}`);
+            child.unref();
             emit({ ok: true, opened: paths.pageDir, editor }, [`${c.green}✓${c.reset} opened ${paths.pageDir} with ${editor}`]);
             break;
         }
