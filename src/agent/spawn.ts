@@ -1344,7 +1344,7 @@ export function spawnAgent(prompt: string, opts: SpawnOpts = {}): SpawnResult {
         }
     }
 
-    if (cli === 'opencode') {
+    if (cli === 'opencode' && permissions === 'auto') {
         ensureOpencodeAlwaysAllowPermissions();
     }
     const cfg = settings["perCli"]?.[cli] || {};

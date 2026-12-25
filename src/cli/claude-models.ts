@@ -25,6 +25,10 @@ export type ClaudeCanonicalModel = (typeof CLAUDE_CANONICAL_MODELS)[number];
 // `claude-opus-5` at 200k and `claude-opus-5[1m]` at 1M.
 
 export const CLAUDE_PINNED_FULL_IDS = [
+  'claude-opus-5-6',
+  'claude-sonnet-5-6',
+  'claude-fable-5-2',
+  'claude-haiku-5-5',
   // claude-fable-5-1 added 2026-09-02 from opencodex ANTHROPIC_MODELS
   // (src/providers/registry.ts:341). No [1m] variant: opencodex's own
   // 1M-context metadata rows cover only claude-opus-4-6/4-7/4-8 and
@@ -61,6 +65,13 @@ export const CLAUDE_PINNED_FULL_IDS = [
 // rewrites are intentionally absent: passthrough policy preserves the
 // user's pinned literal for prompt-cache stability.
 export const CLAUDE_LEGACY_VALUE_MAP: Record<string, string> = {
+  'claude-opus-5.6': 'claude-opus-5-6',
+  'claude-sonnet-5.6': 'claude-sonnet-5-6',
+  'claude-opus-5.5': 'claude-opus-5-5',
+  'claude-sonnet-5.5': 'claude-sonnet-5-5',
+  'claude-haiku-5.5': 'claude-haiku-5-5',
+  'claude-fable-5.2': 'claude-fable-5-2',
+  'claude-fable-5.1': 'claude-fable-5-1',
   'claude-opus-4.8': 'claude-opus-4-8',
   'claude-opus-4.7': 'claude-opus-4-7',
   'claude-opus-4.6': 'claude-opus-4-6',
@@ -88,15 +99,40 @@ export function migrateLegacyClaudeValue(model: string): string {
 }
 
 export function getDefaultClaudeModel(): string {
-  return 'claude-opus-5-5';
+  return 'claude-opus-5-6';
 }
 
-/** The default this project shipped before `claude-opus-5-5`; only this exact value migrates. */
-export const PREVIOUS_DEFAULT_CLAUDE_MODEL = 'claude-opus-4-8';
+/** The default this project shipped immediately before `claude-opus-5-6`. */
+export const PREVIOUS_DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5';
 
-/** Ids Claude Code rejects before 2.1.280; the installed bundle catalog is the capability proof. */
+/** All previously shipped defaults that migrate cleanly to `claude-opus-5-6`. */
+export const PREVIOUS_DEFAULT_CLAUDE_MODELS = ['claude-opus-5-5', 'claude-opus-4-8'] as const;
+
+const CLAUDE_MANDATORY_THINKING_MODELS: ReadonlySet<string> = new Set([
+  'claude-opus-5-6',
+  'claude-sonnet-5-6',
+  'claude-opus-5-5',
+  'claude-sonnet-5-5',
+  'claude-fable-5-2',
+  'claude-fable-5-1',
+  'claude-fable-5',
+  'claude-haiku-5-5',
+  'opus',
+  'sonnet',
+  'fable',
+  'haiku',
+]);
+
+/** Models where Claude Code 2.1.355+ requires thinking and rejects `--thinking disabled`. */
+export function isClaudeMandatoryThinkingModel(model: string): boolean {
+  const value = (model || '').trim().toLowerCase().replace(/\[1m\]$/i, '');
+  if (!value) return false;
+  return CLAUDE_MANDATORY_THINKING_MODELS.has(value);
+}
+
+/** Ids newer Claude Code versions introduce; the installed catalog is the capability proof. */
 export function claudeModelNeedsCatalogEntry(model: string): boolean {
-  return /^claude-opus-5-5(\[1m\])?$/.test(model);
+  return /^claude-(?:opus-5-6|sonnet-5-6|fable-5-2|haiku-5-5|sonnet-5-5|opus-5-5)(?:\[1m\])?$/.test(model);
 }
 
 export function getDefaultClaudeChoices(): string[] {
@@ -135,22 +171,43 @@ export const CLAUDE_WIRE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as 
  */
 export const CLAUDE_EFFORT_CHOICES = [...CLAUDE_WIRE_EFFORTS, 'ultracode'] as const;
 
+export type ClaudeWireEffort = (typeof CLAUDE_WIRE_EFFORTS)[number];
+export type ClaudeEffortChoice = (typeof CLAUDE_EFFORT_CHOICES)[number];
+
+export interface NormalizedClaudeSdkEffort {
+  effort?: ClaudeWireEffort;
+  ultracode: boolean;
+}
+
+const CLAUDE_WIRE_EFFORT_SET: ReadonlySet<string> = new Set(CLAUDE_WIRE_EFFORTS);
+
+/**
+ * Canonical effort normalizer shared across print args, native SDK options, and Code mode:
+ * `ultracode` maps to wire effort `xhigh` + `{ ultracode: true }` settings flag.
+ */
+export function normalizeClaudeSdkEffort(effort: string | undefined): NormalizedClaudeSdkEffort {
+  const trimmed = (effort ?? '').trim();
+  if (!trimmed) return { ultracode: false };
+  if (trimmed === 'ultracode') return { effort: 'xhigh', ultracode: true };
+  if (CLAUDE_WIRE_EFFORT_SET.has(trimmed)) {
+    return { effort: trimmed as ClaudeWireEffort, ultracode: false };
+  }
+  return { ultracode: false };
+}
+
 /**
  * Families that predate extended reasoning. Claude Code reports "ultracode runs at
  * xhigh effort, which <model> doesn't support" for these, so offering the rung
  * would advertise a control that always fails.
  *
- * Matching is anchored on the family segment rather than the whole id so it covers
- * both the full id and the short alias: `haiku` and `claude-haiku-4-5` are the same
- * model, and only one of them carries the `claude-` prefix.
+ * `claude-haiku-5-5` and the `haiku` alias (which resolves to Haiku 5.5) DO support
+ * xhigh/max/ultracode; only Claude 3 and Haiku 4.5 / Haiku 3 predate xhigh.
  */
-const NO_XHIGH_PATTERN = /^(?:claude-)?(?:3-|haiku)/;
+const NO_XHIGH_PATTERN = /^(?:claude-)?(?:3-|haiku-(?:4-5|3))/i;
 
 export function claudeModelSupportsXhigh(model: string): boolean {
   const value = (model || '').trim();
   if (!value) return false;
-  // The remaining short aliases (opus/sonnet/fable) resolve to current flagships,
-  // which all reach xhigh.
   return !NO_XHIGH_PATTERN.test(value);
 }
 

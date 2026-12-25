@@ -530,5 +530,59 @@ test('result usage plus modelUsage reports occupancy with the context window', (
     h.mapper.accept({ type: 'result', subtype: 'success', is_error: false, result: 'ok',
         usage: { input_tokens: 1200, output_tokens: 30, cache_read_input_tokens: 800 },
         modelUsage: { 'claude-opus-5-5': { contextWindow: 200000 } } });
-    assert.deepEqual(h.mapper.contextUsage, { totalTokens: 2000, modelContextWindow: 200000 });
+    assert.deepEqual(h.mapper.contextUsage, { totalTokens: 2030, modelContextWindow: 200000 });
+});
+
+test('modelWindow includes cache_creation_input_tokens + output_tokens and matches active model ID', () => {
+    const h = harness();
+    h.mapper.accept({ type: 'system', subtype: 'init', model: 'claude-opus-5-6' });
+    h.mapper.accept({ type: 'result', subtype: 'success', is_error: false, result: 'ok',
+        usage: { input_tokens: 1000, output_tokens: 250, cache_read_input_tokens: 500, cache_creation_input_tokens: 300 },
+        modelUsage: {
+            'claude-haiku-4-5': { contextWindow: 200000 },
+            'claude-opus-5-6': { contextWindow: 1000000 },
+        } });
+    assert.deepEqual(h.mapper.contextUsage, { totalTokens: 2050, modelContextWindow: 1000000 });
+});
+
+test('new terminal failure reasons surface structured diagnostics (including schema_enforcement_failed)', () => {
+    const schema = harness();
+    const schemaOutcome = schema.mapper.accept({
+        type: 'result', subtype: 'success', is_error: false, terminal_reason: 'schema_enforcement_failed',
+    });
+    assert.equal(schemaOutcome?.status, 'error');
+    assert.match(schema.mapper.failureText ?? '', /required output schema/);
+
+    const retries = harness();
+    retries.mapper.accept({
+        type: 'result', subtype: 'error_max_structured_output_retries', is_error: true,
+        terminal_reason: 'structured_output_retry_exhausted',
+    });
+    assert.match(retries.mapper.failureText ?? '', /structured output/);
+
+    const deferred = harness();
+    deferred.mapper.accept({
+        type: 'result', subtype: 'error_during_execution', is_error: true,
+        terminal_reason: 'tool_deferred_unavailable',
+    });
+    assert.match(deferred.mapper.failureText ?? '', /deferred tool/);
+});
+
+test('thinking blocks with title surface title when thinking text is empty without duplicating', () => {
+    const h = harness();
+    h.start('m-title');
+    h.block(0, { type: 'thinking', thinking: '', title: 'Reading the parser' });
+    h.delta(0, { type: 'thinking_delta', thinking: '', title: 'Reading the parser' });
+    h.stop(0);
+    h.block(1, { type: 'thinking', thinking: '' });
+    h.delta(1, { type: 'thinking_delta', thinking: 'They cover v4.', thinking_title: 'Checking tests' });
+    h.stop(1);
+    h.assistant('m-title', [
+        { type: 'thinking', thinking: '', title: 'Reading the parser' },
+        { type: 'thinking', thinking: 'They cover v4.', thinking_title: 'Checking tests' },
+    ]);
+    const reasoning = h.events.filter(e => e.kind === 'reasoning').map(e => e.text).filter(Boolean);
+    assert.ok(reasoning.includes('Reading the parser'));
+    assert.ok(reasoning.includes('Checking tests\n\nThey cover v4.'));
+    assert.equal(reasoning.some(t => t.includes('Reading the parserReading the parser')), false);
 });

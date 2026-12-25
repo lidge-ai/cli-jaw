@@ -438,7 +438,12 @@ export async function flushHandler(args: string[], ctx: CliCommandContext): Prom
             'sonnet': 'claude',
             'sonnet[1m]': 'claude',
             'haiku': 'claude',
-            // Legacy full IDs (preserved for backward compat)
+            'fable': 'claude',
+            // Current & legacy full IDs (preserved for backward compat)
+            'claude-opus-5-6': 'claude',
+            'claude-sonnet-5-6': 'claude',
+            'claude-fable-5-2': 'claude',
+            'claude-haiku-5-5': 'claude',
             'claude-fable-5': 'claude',
             'claude-fable-5[1m]': 'claude',
             'claude-sonnet-4-6': 'claude',

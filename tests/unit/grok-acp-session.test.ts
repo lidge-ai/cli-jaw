@@ -14,9 +14,11 @@ function setup() {
     ] } };
 }
 
-test('only literal auto can construct native Grok launch arguments', () => {
+test('auto, safe and ask map to verified Grok ACP flags while array allowlists and unknown policies fail closed', () => {
     assert.deepEqual(grokAcpArgs('auto'), ['agent', '--no-leader', '--always-approve', 'stdio']);
-    for (const permissions of ['safe', [], ['auto'], ['read', 'Bash'], ['  read  ', '']] as const) {
+    assert.deepEqual(grokAcpArgs('safe'), ['--permission-mode', 'default', 'agent', '--no-leader', 'stdio']);
+    assert.deepEqual(grokAcpArgs('ask'), ['--permission-mode', 'default', 'agent', '--no-leader', 'stdio']);
+    for (const permissions of [[], ['auto'], ['read', 'Bash'], ['  read  ', '']] as const) {
         assert.throws(() => grokAcpArgs(permissions), /grok_acp_restrictive_policy_unverified/);
     }
     for (const invalid of [undefined, null, true, 'default', 'AUTO', [1], ['read;write']]) {
@@ -57,6 +59,11 @@ test('model aliases resolve current advertised model; effort uses observed choic
     } }] } };
     assert.deepEqual(grokModelSelection(opaque, 'm', 'wire-high'), { modelId: 'm', meta: { reasoningEffort: 'wire-high' } });
     for (const invalid of ['high', 'Very high', 'low']) assert.throws(() => grokModelSelection(opaque, 'm', invalid), /effort_unavailable/);
+    const implicitSupport = { models: { currentModelId: 'm', availableModels: [{ modelId: 'm', _meta: {
+        reasoningEfforts: [{ id: 'low' }, { value: 'high' }],
+    } }] } };
+    assert.deepEqual(grokModelSelection(implicitSupport, 'm', 'low'), { modelId: 'm', meta: { reasoningEffort: 'low' } });
+    assert.deepEqual(grokModelSelection(implicitSupport, 'm', 'high'), { modelId: 'm', meta: { reasoningEffort: 'high' } });
 });
 
 type Wire = { id?: string; method?: string; params: Record<string, unknown> };
@@ -101,6 +108,7 @@ test('factory initializes authenticates creates and configures one reusable nati
     assert.deepEqual(f.calls[0]!.args, ['agent', '--no-leader', '--always-approve', 'stdio']);
     assert.equal(f.calls[0]!.options['shell'], false);
     assert.deepEqual(f.wire.map(x => x.method), ['initialize', 'authenticate', 'session/new', 'session/set_model']);
+    assert.deepEqual(f.wire[0]!.params['_meta'], { clientType: 'extension' });
     assert.deepEqual(f.wire[3]!.params, { sessionId: 'grok-native', modelId: 'grok-4.6', _meta: { reasoningEffort: 'low' } });
     const owner = { binding: { runId: 'grok-run', sessionId: 'jaw-chat', scope: 'grok-scope', turnId: 'jaw-turn' },
         isCurrent: () => true, emit: () => null };
@@ -140,13 +148,67 @@ test('startup rejection never prompts or retries another auth or print transport
     assert.deepEqual(auth.wire.map(x => x.method), ['initialize']); assert.equal(auth.kills, 1);
 });
 
-test('unverified restrictive policies fail before spawn, auth, new or load with no policy conversion', async t => {
+test('unverified restrictive array policies fail before spawn, auth, new or load with no policy conversion', async t => {
     const f = fixture(t);
-    for (const permissions of ['safe', [], ['auto'], ['read'], ['Read', 'Bash']] as const) {
+    for (const permissions of [[], ['auto'], ['read'], ['Read', 'Bash']] as const) {
         await assert.rejects(createGrokSession({ ...f.options, permissions, resumeSessionId: 'existing-native' }),
             /grok_acp_restrictive_policy_unverified/);
     }
     assert.equal(f.calls.length, 0); assert.equal(f.wire.length, 0); assert.equal(f.kills, 0);
+});
+
+test('safe and ask policies launch Grok ACP with --permission-mode default and send ctrl_c cancel meta', { timeout: 5000 }, async t => {
+    for (const permissions of ['safe', 'ask'] as const) {
+        const f = fixture(t);
+        f.hold('session/prompt');
+        const session = await createGrokSession({ ...f.options, permissions });
+        assert.deepEqual(f.calls[0]!.args, ['--permission-mode', 'default', 'agent', '--no-leader', 'stdio']);
+        const owner = { binding: { runId: 'grok-run', sessionId: 'jaw-chat', scope: 'grok-scope', turnId: 'jaw-turn' },
+            isCurrent: () => true, emit: () => null };
+        const pendingPrompt = session.prompt([{ type: 'text', text: 'cancel me' }], owner, () => {});
+        const cancelDone = session.cancel();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const cancelFrame = f.wire.find(x => x.method === 'session/cancel');
+        assert.deepEqual(cancelFrame?.params, { sessionId: 'grok-native', _meta: { cancelTrigger: 'ctrl_c' } });
+        const promptFrame = f.wire.find(x => x.method === 'session/prompt')!;
+        f.child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: promptFrame.id, result: { stopReason: 'cancelled' } }) + '\n');
+        await Promise.all([pendingPrompt, cancelDone]);
+        await session.close();
+    }
+});
+
+test('session/set_model retries once without _meta when reasoningEffort metadata is rejected', { timeout: 5000 }, async t => {
+    const f = fixture(t);
+    let setModelCalls = 0;
+    const origWrite = f.child.stdin._write.bind(f.child.stdin);
+    f.child.stdin = new Writable({ write(chunk, encoding, done) {
+        const frame = JSON.parse(String(chunk)) as Wire;
+        if (frame.method === 'session/set_model') {
+            f.wire.push(frame);
+            setModelCalls++;
+            if (setModelCalls === 1 && frame.params['_meta']) {
+                setImmediate(() => {
+                    f.child.stdout.write(JSON.stringify({
+                        jsonrpc: '2.0', id: frame.id, error: { code: -32602, message: 'effort unsupported' },
+                    }) + '\n');
+                });
+            } else {
+                setImmediate(() => {
+                    f.child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: {} }) + '\n');
+                });
+            }
+            done();
+            return;
+        }
+        origWrite(chunk, encoding, done);
+    } });
+    const session = await createGrokSession(f.options);
+    const setModelFrames = f.wire.filter(x => x.method === 'session/set_model');
+    assert.equal(setModelFrames.length, 2);
+    assert.deepEqual(setModelFrames[0]!.params, { sessionId: 'grok-native', modelId: 'grok-4.6', _meta: { reasoningEffort: 'low' } });
+    assert.deepEqual(setModelFrames[1]!.params, { sessionId: 'grok-native', modelId: 'grok-4.6' });
+    assert.equal(session.idle, true);
+    await session.close();
 });
 
 test('abort closes both spawn race and authentication in flight', { timeout: 5000 }, async t => {
@@ -224,10 +286,10 @@ test('effort choice bounds, uniqueness and object values are independently valid
     assert.throws(() => grokModelSelection(state(), 'm', 'x'.repeat(1025)), /grok_invalid_model_metadata/);
 });
 
-test('restrictive admission is fail-closed for fresh as well as loaded factories', async t => {
+test('restrictive array admission is fail-closed for fresh as well as loaded factories', async t => {
     const f = fixture(t);
     for (const resumeSessionId of [undefined, 'stored-native']) {
-        for (const permissions of ['safe', [], ['auto'], ['read']] as const) {
+        for (const permissions of [[], ['auto'], ['read']] as const) {
             await assert.rejects(createGrokSession({ ...f.options, permissions, resumeSessionId }),
                 /grok_acp_restrictive_policy_unverified/);
         }

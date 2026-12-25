@@ -1,11 +1,73 @@
+import { realpathSync } from 'node:fs';
 import { CLI_KEYS, CLI_REGISTRY } from '../cli/registry.js';
-import { detectCliBinary, type CliDetection } from './cli-detect.js';
+import {
+    detectCliBinary,
+    listCliBinaryCandidates,
+    selectSpawnableCliPath,
+    type CliDetection,
+    type RejectedCliCandidate,
+} from './cli-detect.js';
+
+export function isUnifiedGrokBinaryPath(binaryPath: string): boolean {
+    const raw = typeof binaryPath === 'string' ? binaryPath.trim() : '';
+    if (!raw) return false;
+    let resolved = raw;
+    try {
+        resolved = realpathSync(raw);
+    } catch {
+        resolved = raw;
+    }
+    for (const candidate of [resolved, raw]) {
+        const lower = candidate.replaceAll('\\', '/').toLowerCase();
+        if (lower.includes('/.grok/') || lower.includes('/caskroom/grok-build/')) {
+            return true;
+        }
+        const base = lower.split('/').pop() ?? '';
+        if (
+            base === 'grok'
+            || base === 'grok.exe'
+            || base === 'agent-host'
+            || base === 'agent-host.exe'
+            || base.startsWith('agent-host-')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export function isGrokVersionOutput(output: string): boolean {
+    if (typeof output !== 'string' || !output) return false;
+    return /\bgrok\b/i.test(output) || output.toLowerCase().includes('[unified]');
+}
 
 export function detectCli(name: string): CliDetection {
-    const binary = (CLI_REGISTRY as Record<string, any>)[name]?.binary || name;
+    const entry = (CLI_REGISTRY as Record<string, { binary?: string } | undefined>)[name];
+    const binary = entry?.binary || name;
     if (name === 'kiro-code') return detectKiroCode();
     if (name === 'pi') return detectPi();
+    if (name === 'cursor') return detectCursor(binary);
     return detectCliBinary(binary);
+}
+
+function detectCursor(binary: string): CliDetection {
+    const scan = listCliBinaryCandidates(binary);
+    const rejected: RejectedCliCandidate[] = [];
+    const remaining: string[] = [];
+    for (const candidate of scan.candidates) {
+        if (isUnifiedGrokBinaryPath(candidate.path)) {
+            rejected.push({ path: candidate.path, reason: 'unified grok binary (not cursor-agent)' });
+            continue;
+        }
+        remaining.push(candidate.path);
+    }
+    const selected = selectSpawnableCliPath(remaining);
+    const allRejected = [...rejected, ...(selected.rejected || [])];
+    return {
+        ...selected,
+        ...(allRejected.length ? { rejected: allRejected } : {}),
+        ...(scan.scanError ? { scanError: scan.scanError } : {}),
+    };
 }
 
 function detectPi(): CliDetection {

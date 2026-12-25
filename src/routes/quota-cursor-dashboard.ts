@@ -7,28 +7,72 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'path';
 import { JAW_HOME, SETTINGS_PATH } from '../core/config.js';
+import { isGrokVersionOutput, isUnifiedGrokBinaryPath } from '../core/cli-detection.js';
 import { stripUndefined } from '../core/strip-undefined.js';
 import { asQuotaRecord, quotaNumber, quotaPercent, quotaResetIso, readQuotaJson } from './quota-wire.js';
 
 const execFileAsync = promisify(execFile);
 
 const CURSOR_USAGE_SUMMARY_URL = 'https://cursor.com/api/usage-summary';
+const CURSOR_DEFAULT_BACKEND_URL = 'https://api2.cursor.sh';
 const CURSOR_SESSION_TOKEN_FILE = join(JAW_HOME, 'quota', 'cursor-session-token');
 
 type QuotaRecord = Record<string, unknown>;
+type CursorJsonCommandResult = { kind: 'ok'; data: QuotaRecord } | { kind: 'grok' } | { kind: 'none' };
 
-async function readCursorJsonCommand(binary: string, command: string, args: string[] = []): Promise<QuotaRecord | null> {
+export function resolveCursorBackendUrl(raw = process.env['CURSOR_BACKEND_URL']): string | null {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    const candidate = trimmed || CURSOR_DEFAULT_BACKEND_URL;
+    let parsed: URL;
     try {
-        const { stdout } = await execFileAsync(binary, [command, ...args], {
+        parsed = new URL(candidate);
+    } catch {
+        return null;
+    }
+    const isLocalHttp = parsed.protocol === 'http:'
+        && (parsed.hostname === 'localhost'
+            || parsed.hostname === '127.0.0.1'
+            || parsed.hostname === '[::1]'
+            || parsed.hostname === '::1');
+    if (parsed.protocol !== 'https:' && !isLocalHttp) return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    return parsed.toString().replace(/\/+$/, '');
+}
+
+function recordLooksLikeGrok(data: QuotaRecord): boolean {
+    for (const key of ['cliVersion', 'version', 'name', 'product', 'binary']) {
+        const value = data[key];
+        if (typeof value === 'string' && isGrokVersionOutput(value)) return true;
+    }
+    return false;
+}
+
+async function readCursorJsonCommand(binary: string, command: string, args: string[] = []): Promise<CursorJsonCommandResult> {
+    if (isUnifiedGrokBinaryPath(binary)) return { kind: 'grok' };
+    try {
+        const { stdout, stderr } = await execFileAsync(binary, [command, ...args], {
             encoding: 'utf8',
             timeout: 5000,
         });
-        const parsed = JSON.parse(stdout) as unknown;
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? parsed as QuotaRecord
-            : null;
-    } catch {
-        return null;
+        try {
+            const parsed = JSON.parse(stdout) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                const data = parsed as QuotaRecord;
+                return recordLooksLikeGrok(data) ? { kind: 'grok' } : { kind: 'ok', data };
+            }
+        } catch {
+            if (isGrokVersionOutput(stdout) || isGrokVersionOutput(stderr)) return { kind: 'grok' };
+            return { kind: 'none' };
+        }
+        return isGrokVersionOutput(stdout) || isGrokVersionOutput(stderr) ? { kind: 'grok' } : { kind: 'none' };
+    } catch (error) {
+        if (error && typeof error === 'object') {
+            const err = error as { stdout?: unknown; stderr?: unknown };
+            const errStdout = typeof err.stdout === 'string' ? err.stdout : Buffer.isBuffer(err.stdout) ? err.stdout.toString('utf8') : '';
+            const errStderr = typeof err.stderr === 'string' ? err.stderr : Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : '';
+            if (isGrokVersionOutput(errStdout) || isGrokVersionOutput(errStderr)) return { kind: 'grok' };
+        }
+        return { kind: 'none' };
     }
 }
 
@@ -90,7 +134,9 @@ export function readCursorDashboardSessionToken(): string | null {
     return null;
 }
 
-export async function readCursorStatus(binary = 'cursor-agent'): Promise<QuotaRecord> {
+export async function readCursorStatus(binary = 'cursor-agent'): Promise<QuotaRecord | null> {
+    if (isUnifiedGrokBinaryPath(binary)) return null;
+
     let authenticated = false;
     let source = 'none';
     let subscriptionTier: string | undefined;
@@ -103,10 +149,14 @@ export async function readCursorStatus(binary = 'cursor-agent'): Promise<QuotaRe
         source = 'CURSOR_API_KEY';
     }
 
-    const [status, about] = await Promise.all([
+    const [statusResult, aboutResult] = await Promise.all([
         readCursorJsonCommand(binary, 'status', ['--format', 'json']),
         readCursorJsonCommand(binary, 'about', ['--format', 'json']),
     ]);
+    if (statusResult.kind === 'grok' || aboutResult.kind === 'grok') return null;
+
+    const status = statusResult.kind === 'ok' ? statusResult.data : null;
+    const about = aboutResult.kind === 'ok' ? aboutResult.data : null;
     if (status) {
         authenticated = status["isAuthenticated"] === true
             || status["status"] === 'authenticated'
@@ -277,14 +327,51 @@ export function normalizeCursorAuthUsage(value: unknown): QuotaRecord | null {
     }
     return cursorNativeQuota('cursor:auth-usage', [{ label: 'Cycle', percent: selected.percent, resetsAt }]);
 }
-export async function fetchCursorNativeUsage(accessToken: string): Promise<QuotaRecord | null> {
-    const headers = { Accept: 'application/json', Authorization: `Bearer ${accessToken}`,
-        'User-Agent': 'cli-jaw-quota' };
+export async function exchangeCursorApiKey(
+    apiKey: string,
+    endpoint = resolveCursorBackendUrl(),
+): Promise<string | null> {
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey || !endpoint) return null;
+    try {
+        const response = await fetch(`${endpoint}/auth/exchange_user_api_key`, {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+                Accept: 'application/json',
+                Authorization: `Bearer ${trimmedKey}`,
+                'Content-Type': 'application/json',
+                'User-Agent': 'cli-jaw-quota',
+                'x-cursor-client-type': 'cli',
+            },
+            body: '{}',
+            signal: AbortSignal.timeout(8000),
+        });
+        if (!response.ok) return null;
+        const body = asQuotaRecord(await readQuotaJson(response));
+        const token = body?.['accessToken'];
+        return typeof token === 'string' && token.trim() ? token.trim() : null;
+    } catch {
+        return null;
+    }
+}
+
+export async function fetchCursorNativeUsage(
+    accessToken: string,
+    endpoint = resolveCursorBackendUrl(),
+): Promise<QuotaRecord | null> {
+    if (!endpoint) return null;
+    const headers = {
+        Accept: 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+        'User-Agent': 'cli-jaw-quota',
+        'x-cursor-client-type': 'cli',
+    };
     const stages = [
-        { url: 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage',
+        { url: `${endpoint}/aiserver.v1.DashboardService/GetCurrentPeriodUsage`,
             parse: normalizeCursorPeriodUsage, post: true },
-        { url: 'https://api2.cursor.sh/api/usage/summary', parse: normalizeCursorNativeSummary, post: false },
-        { url: 'https://api2.cursor.sh/auth/usage', parse: normalizeCursorAuthUsage, post: false },
+        { url: `${endpoint}/api/usage/summary`, parse: normalizeCursorNativeSummary, post: false },
+        { url: `${endpoint}/auth/usage`, parse: normalizeCursorAuthUsage, post: false },
     ];
     for (const stage of stages) {
         try {
@@ -323,12 +410,31 @@ function mergeCursorQuota(base: QuotaRecord, overlay: QuotaRecord | null): Quota
 
 export async function fetchCursorUsage(binary = 'cursor-agent'): Promise<QuotaRecord> {
     const base = await readCursorStatus(binary);
-    const accessToken = await readCursorNativeAccessToken();
+    if (!base) {
+        return stripUndefined({
+            authenticated: false,
+            quotaCapable: false,
+            quotaSource: 'not-exposed-by-cursor-cli',
+            displayTier: 'Cursor',
+            account: { type: 'cursor', tier: 'auth/status only' },
+            source: 'none',
+            windows: [],
+        });
+    }
+    let accessToken = await readCursorNativeAccessToken();
+    let exchangedFromApiKey = false;
+    if (!accessToken) {
+        const apiKey = process.env['CURSOR_API_KEY']?.trim();
+        if (apiKey) {
+            accessToken = await exchangeCursorApiKey(apiKey);
+            exchangedFromApiKey = Boolean(accessToken);
+        }
+    }
     if (accessToken) {
         const native = await fetchCursorNativeUsage(accessToken);
         if (native) return mergeCursorQuota(base, native);
     }
     const sessionToken = readCursorDashboardSessionToken();
     if (sessionToken) return mergeCursorQuota(base, await fetchCursorDashboardUsage(sessionToken));
-    return accessToken ? { ...base, error: true, reason: 'native_quota_unavailable' } : base;
+    return accessToken && !exchangedFromApiKey ? { ...base, error: true, reason: 'native_quota_unavailable' } : base;
 }

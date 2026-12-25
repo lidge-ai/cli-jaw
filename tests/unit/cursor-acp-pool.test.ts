@@ -52,7 +52,7 @@ function factoryFixture(t: TestContext) {
 test('factory uses acp stdin protocol and refreshes model/effort without print argv', { timeout: 5000 }, async t => {
     const f = factoryFixture(t);
     const session = await createCursorSession(f.options);
-    assert.deepEqual(f.calls[0]!.args, ['acp']);
+    assert.deepEqual(f.calls[0]!.args, ['--disable-auto-update', 'acp']);
     assert.equal(f.calls[0]!.options['shell'], false);
     assert.deepEqual(f.wire.map(x => x['method']), ['initialize', 'authenticate', 'session/new', 'session/set_config_option', 'session/set_config_option']);
     assert.equal(f.wire[0]!['params'].clientCapabilities._meta.parameterizedModelPicker, true);
@@ -149,7 +149,7 @@ test('Windows direct launch uses the resolver and unknown native wrappers fail b
     const f = factoryFixture(t);
     const session = await createCursorSession({ ...f.options, platform: 'win32', binary: 'C:\\cursor-agent.exe' });
     assert.equal(f.calls[0]!.command, 'C:\\cursor-agent.exe');
-    assert.deepEqual(f.calls[0]!.args, ['acp']);
+    assert.deepEqual(f.calls[0]!.args, ['--disable-auto-update', 'acp']);
     await session.close();
     const refused = factoryFixture(t);
     await assert.rejects(createCursorSession({ ...refused.options, platform: 'win32', binary: 'C:\\unknown.ps1' }), /launch_unsupported/);

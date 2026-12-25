@@ -30,5 +30,5 @@ export function claudeModelGateMessage(binaryPath: string | null | undefined, mo
     if (!binaryPath || !claudeModelNeedsCatalogEntry(model)) return null;
     const catalog = peekClaudeBundleCatalog(binaryPath);
     if (!catalog || claudeCatalogSupports(catalog, model)) return null;
-    return `Claude Code on this machine does not support ${model}. Update Claude Code (2.1.280 or newer) or pick another model.`;
+    return `Claude Code on this machine does not support ${model}. Update Claude Code or pick another model.`;
 }

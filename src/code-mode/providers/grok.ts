@@ -10,12 +10,14 @@ export function createGrokCodeProvider(dependencies: CodeProviderDependencies,
         id: 'grok', describe: dependencies.describe,
         async open(options) {
             admitCodeOpen(options, dependencies);
-            if (options.permissionMode !== 'auto') throw new Error('code_provider_policy_unsupported');
+            if (options.permissionMode !== 'auto' && options.permissionMode !== 'ask') {
+                throw new Error('code_provider_policy_unsupported');
+            }
             return openCodeAcp(options, 'grok', failed => create({
                 binary: dependencies.binary(), env: dependencies.environment(), cwd: options.cwd,
                 model: options.model, effort: options.effort, resumeSessionId: options.nativeCursor,
-                signal: options.signal, permissions: 'auto', registry: options.registry,
-                promptTimeoutMs: CODE_PROMPT_TIMEOUT_MS, failed,
+                signal: options.signal, permissions: options.permissionMode === 'auto' ? 'auto' : 'safe',
+                registry: options.registry, promptTimeoutMs: CODE_PROMPT_TIMEOUT_MS, failed,
                 spawnImpl: codeOwnedSpawn(options, spawnImpl),
             }), grokUsage);
         },

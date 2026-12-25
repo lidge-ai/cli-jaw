@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
     AsideCatalog, AsideCatalogErrorCode, AsideCachedModelId, AsideConfiguredDefault,
-    AsideContext, AsideModelEntry, AsideSelection, AsideThinkingLevel,
+    AsideContext, AsideModelEntry, AsideSelection, AsideSpeed, AsideThinkingLevel,
 } from '../shared/aside-contract.js';
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -16,7 +16,11 @@ const MAX_CACHED_IDS = 2048;
 const MAX_ID_LENGTH = 256;
 const MAX_NAME_LENGTH = 256;
 const MAX_TOKENS = 1_000_000_000;
-const THINKING_LEVELS: readonly AsideThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const THINKING_LEVELS: readonly AsideThinkingLevel[] = [
+    'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultrabrowse',
+];
+const SPEED_LEVELS: readonly AsideSpeed[] = ['default', 'standard', 'fast', 'ultrafast'];
+const ACCOUNT_SELECTOR_RE = /^u(?:0|[1-9][0-9]{0,8})(?::[A-Za-z0-9_-]{1,128})?$/;
 const MESSAGES: Record<AsideCatalogErrorCode, string> = {
     invalid_context: 'Aside requires an explicit valid account.',
     unsupported_host: 'Aside catalog discovery supports the local host only.',
@@ -60,6 +64,10 @@ function identifier(value: unknown, provider = false): string {
 function thinkingLevel(value: unknown): AsideThinkingLevel {
     if (typeof value !== 'string' || !THINKING_LEVELS.includes(value as AsideThinkingLevel)) return fail('malformed_catalog');
     return value as AsideThinkingLevel;
+}
+function speedLevel(value: unknown): AsideSpeed {
+    if (typeof value !== 'string' || !SPEED_LEVELS.includes(value as AsideSpeed)) return fail('malformed_catalog');
+    return value as AsideSpeed;
 }
 function tokenCount(value: unknown): number {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0 || value > MAX_TOKENS) return fail('malformed_catalog');
@@ -157,19 +165,25 @@ function parseDefault(value: unknown): AsideConfiguredDefault | null {
         if (typeof row['fastMode'] !== 'boolean') return fail('malformed_catalog');
         result.fastMode = row['fastMode'];
     }
+    if (row['speed'] !== undefined) result.speed = speedLevel(row['speed']);
     return result;
 }
 
 function validateContext(context: AsideContext): void {
     if (!context || context.host !== 'local') return fail('unsupported_host');
-    if (typeof context.account !== 'string' || !/^u(?:0|[1-9][0-9]{0,8})$/.test(context.account)) return fail('invalid_context');
+    if (typeof context.account !== 'string' || !ACCOUNT_SELECTOR_RE.test(context.account)) return fail('invalid_context');
+}
+function accountDirName(account: string): string {
+    const colon = account.indexOf(':');
+    const base = colon === -1 ? account : account.slice(0, colon);
+    return base.slice(1);
 }
 function sameFile(a: Stats, b: Stats): boolean { return a.dev === b.dev && a.ino === b.ino; }
 function missing(error: unknown): boolean { return !!error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT'; }
 
 /** Check every account-path component, including in-profile links to other accounts. */
 async function profileIdentity(home: string, account: string): Promise<Array<{ path: string; stat: Stats }>> {
-    const paths = [join(home, '.aside'), join(home, '.aside', 'u'), join(home, '.aside', 'u', account.slice(1))];
+    const paths = [join(home, '.aside'), join(home, '.aside', 'u'), join(home, '.aside', 'u', accountDirName(account))];
     const identities: Array<{ path: string; stat: Stats }> = [];
     for (const path of paths) {
         const stat = await lstat(path);
@@ -190,7 +204,7 @@ async function readJson(home: string, account: string, filename: 'models.json' |
     try {
         const identity = await profileIdentity(home, account);
         if (!sameIdentity(identity, expected)) return fail('unsafe_path');
-        const path = join(home, '.aside', 'u', account.slice(1), filename);
+        const path = join(home, '.aside', 'u', accountDirName(account), filename);
         const before = await lstat(path);
         if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || await realpath(path) !== path) return fail('unsafe_path');
         if (before.size > MAX_FILE_BYTES) return fail('limit_exceeded');
@@ -272,7 +286,12 @@ export async function readAsideCatalog(context: AsideContext, options: AsideCata
 }
 
 /** Cached IDs alone cannot select a model; an observed concrete default can resolve the sentinel. */
-export function resolveAsideSelection(catalog: AsideCatalog, model = 'default', effort = 'default'): AsideSelection {
+export function resolveAsideSelection(
+    catalog: AsideCatalog,
+    model = 'default',
+    effort = 'default',
+    speed?: AsideSpeed,
+): AsideSelection {
     validateContext(catalog.context);
     if (catalog.status === 'unavailable' || catalog.diagnostics.some(d => d.source === 'models')) return fail('catalog_unavailable');
     const selected = model === 'default' ? catalog.defaultModel : model;
@@ -287,8 +306,10 @@ export function resolveAsideSelection(catalog: AsideCatalog, model = 'default', 
     if (level !== null && (entry?.capability === 'registered'
         ? !entry.efforts.includes(level)
         : !preference || level !== preference.thinkingLevel)) return fail('effort_unavailable');
+    const resolvedSpeed = speed !== undefined ? speedLevel(speed) : preference?.speed;
     return {
         account: catalog.context.account, host: 'local', provider: entry?.provider ?? preference!.provider,
         modelId: entry?.modelId ?? preference!.modelId, model: selected, effort: level,
+        ...(resolvedSpeed !== undefined ? { speed: resolvedSpeed } : {}),
     };
 }

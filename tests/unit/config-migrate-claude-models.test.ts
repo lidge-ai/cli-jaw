@@ -106,6 +106,16 @@ test('CfgM-010: migrateSettings upgrades dot-form Claude model to hyphen-form', 
     assert.equal(s.perCli.claude.model, 'claude-opus-4-7');
     assert.equal(s.activeOverrides.claude.model, 'claude-sonnet-4-6');
     assert.equal(s.memory.model, 'claude-haiku-4-5');
+
+    const s56 = migrateSettings({
+        cli: 'claude',
+        perCli: { claude: { model: 'claude-opus-5.6', effort: 'high' } },
+        activeOverrides: { claude: { model: 'claude-fable-5.2' } },
+        memory: { cli: 'claude', model: 'claude-haiku-5.5' },
+    });
+    assert.equal(s56.perCli.claude.model, 'claude-opus-5-6');
+    assert.equal(s56.activeOverrides.claude.model, 'claude-fable-5-2');
+    assert.equal(s56.memory.model, 'claude-haiku-5-5');
 });
 
 test('CfgM-008: migrateSettings rewrites deprecated Copilot fast opus model', () => {

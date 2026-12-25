@@ -92,6 +92,7 @@ const THREAD_OWNED_METHODS = new Set([
 const REALTIME_THREAD_METHODS = new Set([
     'thread/realtime/started',
     'thread/realtime/itemAdded',
+    'thread/realtime/item/completed',
     'thread/realtime/transcript/delta',
     'thread/realtime/transcript/done',
     'thread/realtime/outputAudio/delta',
@@ -115,6 +116,8 @@ const REQUEST_HOST_METHODS = new Set([
     'fs/changed',
     'fuzzyFileSearch/sessionUpdated',
     'fuzzyFileSearch/sessionCompleted',
+    'thread/sample/textDelta',
+    'thread/search/partial',
 ]);
 
 const PROCESS_HOST_METHODS = new Set([
@@ -143,6 +146,75 @@ type UnknownNotificationPolicy = 'legacy-raw' | 'diagnostic-only';
 
 export function isRecoverableResumeError(message: string): boolean {
     return RECOVERABLE_RESUME_RE.test(message);
+}
+
+/** True when a `thread/resume` JSON-RPC error represents `modelProviderMismatch`
+ *  (Codex 0.179.0 `ModelProviderError`). Structured `error.data` takes precedence
+ *  so `modelProviderPolicyConflict` and `modelProviderNotConfigured` fail closed. */
+export function isModelProviderMismatchError(err: unknown): boolean {
+    const matchesTag = (tag: string): boolean => {
+        const lower = tag.toLowerCase();
+        return lower === 'modelprovidermismatch' || lower === 'model_provider_mismatch';
+    };
+    let data: unknown;
+    let message = '';
+    if (typeof err === 'string') {
+        message = err;
+    } else if (err && typeof err === 'object') {
+        const rec = err as Record<string, unknown>;
+        data = rec['data'];
+        if (typeof rec['message'] === 'string') message = rec['message'];
+    }
+    if (data !== undefined && data !== null) {
+        if (typeof data === 'string') return matchesTag(data);
+        if (typeof data === 'object' && !Array.isArray(data)) {
+            const map = data as Record<string, unknown>;
+            const kind = map['type'] ?? map['code'] ?? map['errorCode'];
+            if (typeof kind === 'string') return matchesTag(kind);
+            if (Object.hasOwn(map, 'modelProviderMismatch') || Object.hasOwn(map, 'model_provider_mismatch')) {
+                return true;
+            }
+            if (
+                Object.hasOwn(map, 'modelProviderNotConfigured')
+                || Object.hasOwn(map, 'model_provider_not_configured')
+                || Object.hasOwn(map, 'modelProviderPolicyConflict')
+                || Object.hasOwn(map, 'model_provider_policy_conflict')
+            ) {
+                return false;
+            }
+        }
+    }
+    const lower = message.toLowerCase();
+    if (
+        lower.includes('modelproviderpolicyconflict')
+        || lower.includes('model_provider_policy_conflict')
+        || lower.includes('modelprovidernotconfigured')
+        || lower.includes('model_provider_not_configured')
+    ) {
+        return false;
+    }
+    return lower.includes('modelprovidermismatch')
+        || lower.includes('model_provider_mismatch')
+        || lower.includes('model provider mismatch')
+        || lower.includes('provider mismatch');
+}
+
+/** True when a Codex JSON-RPC error is `-32600` reporting an active writer conflict. */
+export function isActiveWriterConflictError(err: unknown): boolean {
+    let code: unknown;
+    let message = '';
+    if (typeof err === 'string') {
+        message = err;
+    } else if (err && typeof err === 'object') {
+        const rec = err as Record<string, unknown>;
+        code = rec['code'];
+        if (typeof rec['message'] === 'string') message = rec['message'];
+    } else {
+        return false;
+    }
+    const hasCode = code === -32600
+        || (code === undefined && /JSON-RPC error -32600\b/.test(message));
+    return hasCode && message.toLowerCase().includes('already has an active writer');
 }
 
 function isTerminalInterruptRaceError(err: Error): boolean {
@@ -467,6 +539,10 @@ export class CodexAppClient extends EventEmitter {
         return this.resumeThreadScoped(scope, threadId, options);
     }
 
+    async forkThread(scope: string, threadId: string, options: CodexThreadOptions): Promise<string> {
+        return this.forkThreadScoped(scope, threadId, options);
+    }
+
     async startTurn(scope: string, prompt: string): Promise<void> {
         return this.startTurnScoped(scope, prompt);
     }
@@ -652,6 +728,43 @@ export class CodexAppClient extends EventEmitter {
             this.throwIfOperationFailed(operation);
             state.operation = 'idle';
             return result.thread.id;
+        } catch (err) {
+            if (state.operation !== 'terminal') state.operation = 'idle';
+            throw err;
+        } finally {
+            if (state.pendingOperation === operation) state.pendingOperation = null;
+        }
+    }
+
+    private async forkThreadScoped(
+        scope: string,
+        threadId: string,
+        options: CodexThreadOptions,
+    ): Promise<string> {
+        const state = this.beginScopeRebind(scope, options);
+        const operation = this.beginPendingOperation(state, 'binding');
+        try {
+            const result = await Promise.race([
+                this.request('thread/fork', {
+                    threadId,
+                    model: state.model,
+                    approvalPolicy: state.approvalPolicy ?? 'never',
+                    sandbox: state.sandbox ?? 'danger-full-access',
+                    cwd: state.cwd,
+                    config: this.reasoningConfig(state),
+                    excludeTurns: true,
+                    ...(state.instructions ? { developerInstructions: state.instructions } : {}),
+                }) as Promise<{ thread?: { id?: string } }>,
+                operation.failure,
+            ]);
+            const forkedId = result?.thread?.id;
+            if (!forkedId) {
+                throw new Error(`thread/fork returned no thread id for scope ${scope}`);
+            }
+            this.bindThread(scope, forkedId);
+            this.throwIfOperationFailed(operation);
+            state.operation = 'idle';
+            return forkedId;
         } catch (err) {
             if (state.operation !== 'terminal') state.operation = 'idle';
             throw err;
@@ -1411,8 +1524,9 @@ export class CodexAppClient extends EventEmitter {
                     `JSON-RPC error ${String(error['code'] ?? '')}: ${String(error['message'] ?? '')}`,
                 );
                 // Preserve the structured payload: turn/steer rejections carry
-                // data.codexErrorInfo.activeTurnNotSteerable.turnKind, which the
-                // caller needs to distinguish "queue instead" from real failures.
+                // data.codexErrorInfo.activeTurnNotSteerable.turnKind, and
+                // thread/resume conflict checks inspect code (-32600) and data.
+                if (error['code'] !== undefined) (err as Error & { code?: unknown }).code = error['code'];
                 if (error['data'] !== undefined) (err as Error & { data?: unknown }).data = error['data'];
                 handler.reject(err);
             } else {

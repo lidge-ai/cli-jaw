@@ -107,15 +107,17 @@ test('Model defaults imports canonical CLI metadata from agent-meta', () => {
     const source = readFileSync('public/manager/src/settings/pages/ModelProvider.tsx', 'utf8');
     assert.ok(source.includes("from './components/agent/agent-meta'"));
     assert.ok(source.includes('Model defaults'));
-    assert.deepEqual(metaFor('codex').models, ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-sol', 'gpt-6-luna']);
+    assert.deepEqual(metaFor('codex').models, [
+        'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol',
+        'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
+        'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark',
+    ]);
     assert.equal(metaFor('agy').label, 'Antigravity');
-    // Label form only: AGY rejects a tier-less slug when no --effort is sent,
-    // and cli-jaw never sends one for AGY.
-    assert.equal(metaFor('agy').models.includes('Gemini 3.6 Flash (Medium)'), true);
+    assert.equal(metaFor('agy').models.includes('Gemini Neon (Medium)'), true);
     assert.equal(metaFor('agy').models.includes('gemini-3.5-flash'), false);
     assert.match(metaFor('agy').modelNote || '', /probes the installed binary/);
     assert.match(metaFor('agy').modelNote || '', /--model/);
-    assert.match(metaFor('agy').effortNote || '', /no separate effort flag/);
+    assert.match(metaFor('agy').effortNote || '', /--effort/);
     assert.equal(metaFor('cursor').models.includes('gpt-5.5'), true);
     assert.equal(metaFor('cursor').models.includes('gpt-5.1-codex-mini'), true);
     assert.equal(metaFor('cursor').models.includes('claude-opus-5'), true);

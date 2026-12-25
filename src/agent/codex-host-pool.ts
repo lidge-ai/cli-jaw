@@ -2,7 +2,13 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { delimiter, isAbsolute, resolve, sep } from 'node:path';
 import { resolveCodexAppLaneKey, resolveScopedSessionBucket, type CodexAppLaneMode } from './args.js';
-import { CodexAppClient, isRecoverableResumeError, type CodexThreadOptions } from './codex-app-client.js';
+import {
+    CodexAppClient,
+    isActiveWriterConflictError,
+    isModelProviderMismatchError,
+    isRecoverableResumeError,
+    type CodexThreadOptions,
+} from './codex-app-client.js';
 const DEFAULT_WAIT_MS = 60_000, LANE_IDLE_MS = 15 * 60_000, HOST_IDLE_MS = 15 * 60_000, SWEEP_MS = 60_000;
 const ENV_HMAC_KEY = randomBytes(32);
 export interface CodexHostPrepareOptions {
@@ -341,10 +347,22 @@ async function bindLane(
                 ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
             };
             if (stored) {
-                try { lane.threadId = await client.resumeThread(lane.laneScope, stored, threadOptions); resumedThread = true; }
-                catch (error) {
-                    if (!isRecoverableResumeError((error as Error).message)) throw error;
-                    lane.threadId = await client.startThread(lane.laneScope, threadOptions);
+                try {
+                    lane.threadId = await client.resumeThread(lane.laneScope, stored, threadOptions);
+                    resumedThread = true;
+                } catch (error) {
+                    if (isModelProviderMismatchError(error) || isActiveWriterConflictError(error)) {
+                        try {
+                            lane.threadId = await client.forkThread(lane.laneScope, stored, threadOptions);
+                            resumedThread = true;
+                        } catch (forkError) {
+                            if (!isRecoverableResumeError((forkError as Error).message)) throw forkError;
+                            lane.threadId = await client.startThread(lane.laneScope, threadOptions);
+                        }
+                    } else {
+                        if (!isRecoverableResumeError((error as Error).message)) throw error;
+                        lane.threadId = await client.startThread(lane.laneScope, threadOptions);
+                    }
                 }
             } else lane.threadId = await client.startThread(lane.laneScope, threadOptions);
             lane.bindingEpoch = nextBindingEpoch++;

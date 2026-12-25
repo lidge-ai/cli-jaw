@@ -316,12 +316,15 @@ test('duplicate peer ID retires instead of later sending a successful duplicate 
 
 test('unsupported host operations and malformed permission params only receive fixed errors', { timeout: 5000 }, async t => {
     const f = fixture(t);
-    const methods = ['fs/read_text_file', 'fs/write_text_file', 'terminal/create', 'terminal/output',
-        'terminal/wait_for_exit', 'terminal/kill', 'terminal/release', 'cursor/ask_question', 'cursor/create_plan'];
-    methods.forEach((method, id) => f.request(id, { sessionId: 'native', path: '/private/not-opened' }, method));
+    const unsupported = ['fs/read_text_file', 'fs/write_text_file', 'terminal/create', 'terminal/output',
+        'terminal/wait_for_exit', 'terminal/kill', 'terminal/release'];
+    const cursorExt = ['cursor/ask_question', 'cursor/create_plan'];
+    unsupported.forEach((method, id) => f.request(id, { sessionId: 'native', path: '/private/not-opened' }, method));
+    cursorExt.forEach((method, idx) => f.request(unsupported.length + idx, { sessionId: 'native', path: '/private/not-opened' }, method));
     f.request('bad', { ...params(), sessionId: 'foreign' });
     await f.waitFor(() => f.writes.length === 10);
-    assert.ok(f.writes.slice(0, 9).every(write => write.error.code === -32601));
+    assert.ok(f.writes.slice(0, 7).every(write => write.error.code === -32601));
+    assert.ok(f.writes.slice(7, 9).every(write => write.error === undefined && JSON.stringify(write.result) === '{}'));
     assert.equal(f.writes[9]!.error.code, -32602);
     assert.deepEqual(f.registry.list('chat'), []);
     assert.deepEqual(published, []);

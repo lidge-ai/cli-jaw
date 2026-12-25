@@ -48,9 +48,15 @@ test('Claude Code provider passes the thinking switch and reconfigures model and
     await handle.reconfigure!({ model: 'claude-sonnet-5', effort: null }, { model: 'claude-opus-4-8', effort: 'high' });
     assert.deepEqual(off.runtime.reconfigured, [{ next: { model: 'claude-sonnet-5', effort: null },
         previous: { model: 'claude-opus-4-8', effort: 'high' } }]);
+    await handle.reconfigure!({ model: 'claude-opus-5-6', effort: 'ultracode' }, { model: 'claude-sonnet-5', effort: null });
+    assert.deepEqual(off.runtime.reconfigured.at(-1), { next: { model: 'claude-opus-5-6', effort: 'xhigh' },
+        previous: { model: 'claude-sonnet-5', effort: null } });
     await assert.rejects(async () => handle.reconfigure!({ model: 'x', effort: 'ultra' },
         { model: 'claude-opus-4-8', effort: null }), /code_provider_effort_unsupported/);
     await handle.close();
+    const ultracode = harness({ model: 'claude-opus-5-6', effort: 'ultracode' });
+    await (await ultracode.open()).close();
+    assert.equal(ultracode.captured()['prepared'].effort, 'ultracode');
     const unset = harness();
     await (await unset.open()).close();
     assert.equal('thinking' in unset.captured()['prepared'], false, 'null leaves the CLI default');

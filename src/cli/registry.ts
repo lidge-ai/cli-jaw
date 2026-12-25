@@ -6,29 +6,30 @@ import type { CliEngine } from '../types/cli-engine.js';
 import type { RuntimeTransport } from '../shared/runtime-contract.js';
 import { isSwitchableNativeCli } from '../agent/runtime/selection.js';
 
-export const CODEX_MODEL_CHOICES = ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-sol', 'gpt-6-luna'];
+export const CODEX_MODEL_CHOICES = [
+    'gpt-6.3-astra',
+    'gpt-6.2-sol',
+    'gpt-6.1-terra',
+    'gpt-6-luna',
+    'gpt-6-sol',
+    'gpt-5.6-sol',
+    'gpt-5.6-terra',
+    'gpt-5.6-luna',
+    'gpt-5.5',
+    'gpt-5.4',
+    'gpt-5.4-mini',
+    'gpt-5.3-codex-spark',
+];
 /**
- * Static effort fallback for Codex when opencodex is not running. When ocx IS
- * running, registry-live.ts replaces this with the live per-model sets, which
- * can include `max` and `ultra`.
- */
-/**
- * Static effort fallback for Codex when opencodex is not running. When ocx IS
- * running, registry-live.ts replaces this with the live per-model sets, which
- * narrow it per model — `gpt-5.6-sol` reaches `ultra` while `gpt-5.6-luna` stops
- * at `max`.
- *
- * The fallback is deliberately the union rather than a per-model table. Its job is
- * to keep the picker from emptying, not to be an accurate catalog, and a hand-kept
- * table here would recreate exactly the manual sync debt live discovery removed.
- * The rung that is wrong for a given model is also unreachable in practice: this
- * list is only used when opencodex is absent, and Codex runs through that proxy.
+ * Static effort fallback for Codex when opencodex and ~/.codex/models_cache.json
+ * are unavailable. When live discovery is available, registry-live.ts replaces
+ * this with per-model sets (`gpt-6.3-astra` reaches `persistent`, `gpt-6.2-sol`
+ * and `gpt-6.1-terra` reach `ultra`, `gpt-6-luna` stops at `max`).
  *
  * `minimal` is left out. It appears in the live union because some routed models
- * advertise it, but none of the GPT ids in `CODEX_MODEL_CHOICES` were observed to
- * take it, so offering it here would be a rung with nothing behind it.
+ * advertise it, but none of the static GPT ids in `CODEX_MODEL_CHOICES` take it.
  */
-export const CODEX_EFFORT_CHOICES = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const CODEX_EFFORT_CHOICES = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
 export const CLI_REGISTRY = {
     aside: {
@@ -40,38 +41,35 @@ export const CLI_REGISTRY = {
         label: 'Antigravity',
         binary: 'agy',
         experimental: true,
-        defaultModel: 'Gemini 3.7 Flash (Medium)',
+        defaultModel: 'Gemini Neon (Medium)',
         defaultEffort: '',
-        efforts: [],
-        // Tier-bearing label form, which is what `agy --model` accepts on its
-        // own. cli-jaw never sends --effort for AGY, and a tier-less slug is
-        // rejected in that shape ("requires --effort"). `agy models` prints two
-        // columns; the SECOND is this form. Do not paste the first (the
-        // effort-suffixed slug `gemini-3.7-flash-medium`) here.
-        //
-        // Refreshed 2026-09-02 against AGY 1.1.13 by reading `agy models`.
-        // Google pulls the previous Flash generation from Antigravity soon
-        // after the next ships, so this list is checked against the binary
-        // rather than derived: 1.1.13 offers 3.7 and 3.6 and no longer offers
-        // 3.5 at all.
-        //
-        // `defaultModel` moved off 3.5 Flash because the earlier note here --
-        // "promoting a default is a policy decision, not a catalog sync" --
-        // stopped applying once 3.5 disappeared from the binary. Keeping it
-        // was no longer a conservative choice; it pointed every new AGY
-        // session at a model AGY cannot serve.
+        efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+        // Tier-bearing label forms and Dec 2026 Antigravity 1.6.x roster
+        // (Gemini 4 Neon/Hydrogen/Carbon/Helium, Orchestrator, and hosted Claude 5.x).
+        // When the selected model already carries a tier suffix, args.ts omits --effort;
+        // when a base slug is selected and `agy --help` advertises --effort, args.ts forwards it.
         models: [
-            'Gemini 3.7 Flash (High)',
-            'Gemini 3.7 Flash (Medium)',
-            'Gemini 3.7 Flash (Low)',
-            'Gemini 3.6 Flash (High)',
-            'Gemini 3.6 Flash (Medium)',
-            'Gemini 3.6 Flash (Low)',
-            'Gemini 3.1 Pro (High)',
-            'Gemini 3.1 Pro (Low)',
-            'Claude Sonnet 4.6 (Thinking)',
-            'Claude Opus 4.6 (Thinking)',
-            'GPT-OSS 120B (Medium)',
+            'Gemini Neon (XHigh)',
+            'Gemini Neon (High)',
+            'Gemini Neon (Medium)',
+            'Gemini Neon (Low)',
+            'Gemini Hydrogen (XHigh)',
+            'Gemini Hydrogen (High)',
+            'Gemini Hydrogen (Medium)',
+            'Gemini Hydrogen (Low)',
+            'Gemini Carbon (High)',
+            'Gemini Carbon (Medium)',
+            'Gemini Carbon (Low)',
+            'Gemini Helium (XHigh)',
+            'Gemini Helium (High)',
+            'Gemini Helium (Medium)',
+            'Gemini Helium (Low)',
+            'Orchestrator (Neon)',
+            'Orchestrator (Carbon)',
+            'Claude Opus 5.6',
+            'Claude Sonnet 5.6',
+            'Claude Fable 5.2',
+            'Claude Opus 5.5',
         ],
     },
     pi: {
@@ -81,9 +79,9 @@ export const CLI_REGISTRY = {
         defaultProvider: 'progrok',
         defaultModel: 'grok-composer-2.5-fast',
         defaultEffort: 'medium',
-        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        efforts: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
         effortNote: 'Pi thinking level via RPC set_thinking_level',
-        models: ['grok-composer-2.5-fast', 'grok-4.6', 'grok-4.5', 'grok-4.3'],
+        models: ['grok-composer-2.5-fast', 'grok-4.7', 'grok-4.6', 'grok-4.5', 'grok-4.3'],
     },
     claude: {
         label: 'Claude',
@@ -91,15 +89,15 @@ export const CLI_REGISTRY = {
         defaultModel: getDefaultClaudeModel(),
         defaultEffort: 'medium',
         // `ultracode` is a Claude Code session setting, not a wire effort; it is
-        // normalized to xhigh plus a settings flag in src/agent/args.ts. Live
-        // registry narrows it per model, since it needs xhigh support.
+        // normalized to xhigh plus a settings flag in src/agent/args.ts and
+        // src/agent/runtime/claude-sdk-options.ts. Live registry narrows it per model.
         efforts: [...CLAUDE_EFFORT_CHOICES],
         models: getDefaultClaudeChoices(),
     },
     codex: {
         label: 'Codex',
         binary: 'codex',
-        defaultModel: 'gpt-5.5',
+        defaultModel: 'gpt-6.3-astra',
         defaultEffort: 'medium',
         efforts: CODEX_EFFORT_CHOICES,
         models: CODEX_MODEL_CHOICES,
@@ -107,7 +105,7 @@ export const CLI_REGISTRY = {
     'codex-app': {
         label: 'Codex App',
         binary: 'codex',
-        defaultModel: 'gpt-5.5',
+        defaultModel: 'gpt-6.3-astra',
         defaultEffort: 'medium',
         efforts: CODEX_EFFORT_CHOICES,
         models: CODEX_MODEL_CHOICES,
@@ -127,16 +125,16 @@ export const CLI_REGISTRY = {
         binary: 'grok',
         defaultModel: 'grok-build',
         defaultEffort: '',
-        efforts: [],
-        effortNote: 'unsupported by grok-build/composer; do not pass --effort',
-        models: ['grok-build', 'grok-composer-2.5-fast'],
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        effortNote: 'Grok CLI forwards --reasoning-effort; ACP initialize advertises per-model efforts',
+        models: ['grok-build', 'grok-composer-2.5-fast', 'grok-4.7'],
     },
     'kiro-code': {
         label: 'Kiro',
         binary: 'kiro-cli',
         defaultModel: 'auto',
         defaultEffort: 'medium',
-        efforts: ['low', 'medium', 'high', 'xhigh'],
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
         effortNote: 'Kiro CLI forwards --effort; cli-jaw maps xhigh to Kiro max on the wire',
         // Static fallback for when `kiro-cli` is absent or its inventory probe
         // fails (registry-live.ts replaces this wholesale on success). Mirrors
@@ -144,9 +142,19 @@ export const CLI_REGISTRY = {
         // `claude-fable-5` is cli-jaw-only and intentionally retained.
         models: [
             'auto',
+            'gpt-6.3-astra',
+            'gpt-6.2-sol',
+            'gpt-6.2-astra',
+            'gpt-6.1-sol',
+            'gpt-6.1-terra',
+            'gpt-6-sol',
+            'gpt-6-luna',
             'gpt-5.6-sol',
             'gpt-5.6-terra',
             'gpt-5.6-luna',
+            'claude-opus-5.5',
+            'claude-sonnet-5.5',
+            'claude-haiku-5.5',
             'claude-fable-5',
             'claude-sonnet-5',
             'claude-opus-5',
@@ -168,40 +176,45 @@ export const CLI_REGISTRY = {
     opencode: {
         label: 'OpenCode',
         binary: 'opencode',
-        defaultModel: 'opencode-go/kimi-k2.7-code',
+        defaultModel: 'opencode-go/kimi-k3.1-pro',
         defaultEffort: '',
-        efforts: ['minimal', 'low', 'high', 'max'],
-        // The full opencode-go roster, refreshed 2026-09-02 against
-        // opencodex src/generated/model-metadata.ts:50 (24 ids). `defaultModel`
-        // follows opencodex's own default for the provider
-        // (src/providers/registry.ts:1458, `kimi-k2.7-code`); the previous
-        // kimi-k2.6 is kept in the list rather than dropped, since the provider
-        // still serves it.
+        efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'thinking'],
+        // Live opencode-go roster verified 2026-12-25 against `opencode 1.19.6 models --verbose` (34 ids).
         models: [
-            'opencode-go/kimi-k2.7-code',
+            'opencode-go/kimi-k3.1-pro',
+            'opencode-go/kimi-k3.1-pro-fast',
+            'opencode-go/kimi-k3.2-flash',
             'opencode-go/kimi-k3',
-            'opencode-go/kimi-k2.6',
-            'opencode-go/kimi-k2.5',
+            'opencode-go/glm-5.4',
             'opencode-go/glm-5.3',
-            'opencode-go/glm-5.2',
-            'opencode-go/glm-5.1',
-            'opencode-go/glm-5',
-            'opencode-go/grok-4.6',
-            'opencode-go/grok-4.5',
-            'opencode-go/minimax-m3',
-            'opencode-go/minimax-m2.7',
-            'opencode-go/minimax-m2.5',
-            'opencode-go/qwen3.7-max',
-            'opencode-go/qwen3.7-plus',
-            'opencode-go/qwen3.6-plus',
-            'opencode-go/qwen3.5-plus',
-            'opencode-go/mimo-v2.5-pro',
-            'opencode-go/mimo-v2.5',
-            'opencode-go/mimo-v2-pro',
-            'opencode-go/mimo-v2-omni',
+            'opencode-go/glm-5.3-fast',
+            'opencode-go/glm-5.3-flash',
+            'opencode-go/gpt-6-luna',
+            'opencode-go/gpt-5.6-luna',
+            'opencode-go/claude-haiku-5-5',
+            'opencode-go/gemini-4-argon',
+            'opencode-go/grok-4.7',
+            'opencode-go/deepseek-v4.1-flash',
+            'opencode-go/deepseek-v4.1-flash-fast',
             'opencode-go/deepseek-v4-pro',
-            'opencode-go/deepseek-v4-flash',
-            'opencode-go/hy3',
+            'opencode-go/minimax-m4',
+            'opencode-go/minimax-m3.1-flash',
+            'opencode-go/minimax-m3',
+            'opencode-go/qwen4-max',
+            'opencode-go/qwen3.8-max',
+            'opencode-go/qwen3.8-flash',
+            'opencode-go/qwen3.7-plus',
+            'opencode-go/mimo-v2.6-pro',
+            'opencode-go/mimo-v2.6-flash',
+            'opencode-go/muse-ember-1.1',
+            'opencode-go/hy4',
+            'opencode-go/hy4-flash',
+            'opencode-go/longcat-2.5',
+            'opencode-go/step-5',
+            'opencode-go/beam-contributor',
+            'opencode-go/iceman-contributor-free',
+            'opencode-go/subq-savant-1.5',
+            'opencode-go/subq-savant-1.4',
         ],
     },
     copilot: {
@@ -209,19 +222,17 @@ export const CLI_REGISTRY = {
         binary: 'copilot',
         defaultModel: 'claude-sonnet-4.6',
         defaultEffort: 'high',
-        efforts: ['low', 'medium', 'high'],
+        efforts: ['low', 'medium', 'high', 'xhigh'],
         effortNote: '→ ~/.copilot/config.json',
-        // gpt-5.6 trio added 2026-09-02 from opencodex
-        // src/providers/registry.ts:2866, and they are real routed models rather
-        // than seeds -- each carries an explicit `openai-responses` wire
-        // declaration at :2874-2881.
-        //
-        // The cli-jaw-only Claude ids below are deliberately KEPT. opencodex marks
-        // this provider `liveModels: true` and calls its own array a cold-start
-        // fallback (:2854-2856), so absence there is weak evidence of retirement,
-        // not proof of it. Removing a model a user can still select would be a
-        // regression dressed as a sync.
         models: [
+            'auto',
+            'gpt-6.3-astra',
+            'gpt-6.2-sol',
+            'gpt-6.2-astra',
+            'gpt-6.1-sol',
+            'gpt-6.1-terra',
+            'gpt-6-sol',
+            'gpt-6-luna',
             'gpt-5.6-sol',
             'gpt-5.6-terra',
             'gpt-5.6-luna',
@@ -238,6 +249,7 @@ export const CLI_REGISTRY = {
             'gpt-5.1-codex',
             'gpt-4.1',
             'gpt-5-mini',
+            'mai-code-2-flash',
         ],
     },
 };

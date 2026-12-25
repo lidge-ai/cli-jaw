@@ -12,7 +12,7 @@
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { detectCli } from '../core/cli-detection.js';
+import { detectCli, isGrokVersionOutput, isUnifiedGrokBinaryPath } from '../core/cli-detection.js';
 import { CURSOR_EFFORT_CHOICES } from './cursor-runtime.js';
 
 const execFileAsync = promisify(execFile);
@@ -24,6 +24,8 @@ export interface CursorModelInventory {
     baseModels: string[];
     /** Effort rungs observed per base model, in canonical ladder order. */
     effortsByModel: Record<string, string[]>;
+    /** Model id marked `(default)` or `(current)` in the CLI listing, if any. */
+    defaultModel?: string;
     source: string;
 }
 
@@ -37,12 +39,14 @@ export interface CursorModelInventory {
 const SUFFIX_TO_EFFORT: Array<[string, string]> = [
     ['extra-high-fast', 'xhigh-fast'],
     ['extra-high', 'xhigh'],
+    ['minimal-fast', 'minimal-fast'],
     ['medium-fast', 'medium-fast'],
     ['none-fast', 'none-fast'],
     ['high-fast', 'high-fast'],
     ['xhigh-fast', 'xhigh-fast'],
     ['low-fast', 'low-fast'],
     ['max-fast', 'max-fast'],
+    ['minimal', 'minimal'],
     ['medium', 'medium'],
     ['xhigh', 'xhigh'],
     ['none', 'none'],
@@ -81,6 +85,39 @@ export function splitCursorModelId(id: string): { base: string; effort?: string 
     return { base: stripAccountPrefix(value) };
 }
 
+const MODEL_ROW_RE = /^([A-Za-z0-9][A-Za-z0-9._-]*) - (.+)$/;
+
+function detectRowMarkers(label: string): { isDefault: boolean; isCurrent: boolean } {
+    let rest = label.trim();
+    let isDefault = false;
+    let isCurrent = false;
+    for (;;) {
+        const lower = rest.toLowerCase();
+        if (lower.endsWith('(default)')) {
+            isDefault = true;
+            rest = rest.slice(0, -'(default)'.length).trimEnd();
+        } else if (lower.endsWith('(current)')) {
+            isCurrent = true;
+            rest = rest.slice(0, -'(current)'.length).trimEnd();
+        } else {
+            break;
+        }
+    }
+    return { isDefault, isCurrent };
+}
+
+function looksLikeGrokCliListing(stdout: string): boolean {
+    for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        // Skip genuine Cursor `<id> - <label>` model rows, which legitimately
+        // include Grok models (e.g. `cursor-grok-4.6-high - Cursor Grok 4.6`).
+        if (MODEL_ROW_RE.test(line)) continue;
+        if (isGrokVersionOutput(line)) return true;
+    }
+    return false;
+}
+
 /**
  * Parse `cursor-agent --list-models` output.
  *
@@ -91,12 +128,19 @@ export function splitCursorModelId(id: string): { base: string; effort?: string 
 export function parseCursorModelList(stdout: string): CursorModelInventory | null {
     const modelIds: string[] = [];
     const seenIds = new Set<string>();
+    let defaultModel: string | undefined;
+    let currentModel: string | undefined;
     for (const rawLine of stdout.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith('Tip:')) continue;
-        const match = /^([A-Za-z0-9][A-Za-z0-9._-]*) - \S/.exec(line);
+        const match = MODEL_ROW_RE.exec(line);
         if (!match) continue;
         const id = match[1]!;
+        const label = match[2]!.trim();
+        if (!label) continue;
+        const markers = detectRowMarkers(label);
+        if (markers.isDefault && !defaultModel) defaultModel = id;
+        if (markers.isCurrent && !currentModel) currentModel = id;
         if (seenIds.has(id)) continue;
         seenIds.add(id);
         modelIds.push(id);
@@ -126,8 +170,10 @@ export function parseCursorModelList(stdout: string): CursorModelInventory | nul
         );
     }
 
+    const resolvedDefault = defaultModel ?? currentModel;
     return {
         modelIds, baseModels, effortsByModel,
+        ...(resolvedDefault ? { defaultModel: resolvedDefault } : {}),
         source: 'cursor-agent --list-models',
     };
 }
@@ -138,13 +184,14 @@ export function parseCursorModelList(stdout: string): CursorModelInventory | nul
  */
 export async function fetchCursorModelInventory(binary?: string): Promise<CursorModelInventory | null> {
     const resolvedBinary = binary || detectCli('cursor').path;
-    if (!resolvedBinary) return null;
+    if (!resolvedBinary || isUnifiedGrokBinaryPath(resolvedBinary)) return null;
     try {
         const { stdout } = await execFileAsync(resolvedBinary, ['--list-models'], {
             encoding: 'utf8',
             timeout: 15000,
             env: { ...process.env, NO_COLOR: '1' },
         });
+        if (looksLikeGrokCliListing(stdout)) return null;
         return parseCursorModelList(stdout);
     } catch {
         return null;

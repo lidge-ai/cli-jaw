@@ -143,3 +143,49 @@ test('Go key precedence remains env, dedicated file, native auth, settings', t =
     dedicated = false; assert.equal(readOpenCodeGoApiKey(), 'native-key');
     native = false; assert.equal(readOpenCodeGoApiKey(), 'settings-key');
 });
+
+test('Go key honors XDG_DATA_HOME, OPENCODE_AUTH_CONTENT, and OPENCODE_API_KEY fallback', t => {
+    const oldGo = process.env['OPENCODE_GO_API_KEY'];
+    const oldContent = process.env['OPENCODE_AUTH_CONTENT'];
+    const oldXdg = process.env['XDG_DATA_HOME'];
+    const oldApi = process.env['OPENCODE_API_KEY'];
+    t.after(() => {
+        for (const [key, val] of [
+            ['OPENCODE_GO_API_KEY', oldGo],
+            ['OPENCODE_AUTH_CONTENT', oldContent],
+            ['XDG_DATA_HOME', oldXdg],
+            ['OPENCODE_API_KEY', oldApi],
+        ] as const) {
+            if (val === undefined) delete process.env[key];
+            else process.env[key] = val;
+        }
+    });
+    delete process.env['OPENCODE_GO_API_KEY'];
+    delete process.env['OPENCODE_AUTH_CONTENT'];
+    delete process.env['OPENCODE_API_KEY'];
+    process.env['XDG_DATA_HOME'] = '/custom/xdg-data';
+
+    const readPaths: string[] = [];
+    t.mock.method(fs, 'readFileSync', (filePath: unknown) => {
+        const normalized = String(filePath).replaceAll('\\', '/');
+        readPaths.push(normalized);
+        if (normalized === '/custom/xdg-data/opencode/auth.json') {
+            return JSON.stringify({ 'opencode-go': { type: 'api', key: 'xdg-auth-key' } });
+        }
+        throw new Error('absent');
+    });
+
+    assert.equal(readOpenCodeGoApiKey(), 'xdg-auth-key');
+    assert.ok(readPaths.includes('/custom/xdg-data/opencode/auth.json'));
+
+    // OPENCODE_AUTH_CONTENT overrides reading auth.json from disk.
+    readPaths.length = 0;
+    process.env['OPENCODE_AUTH_CONTENT'] = JSON.stringify({ 'opencode-go': { type: 'api', key: 'env-json-key' } });
+    assert.equal(readOpenCodeGoApiKey(), 'env-json-key');
+    assert.equal(readPaths.some(p => p.endsWith('auth.json')), false);
+
+    // OPENCODE_API_KEY acts as fallback when other sources are absent.
+    process.env['OPENCODE_AUTH_CONTENT'] = '{}';
+    process.env['OPENCODE_API_KEY'] = 'fallback-opencode-key';
+    assert.equal(readOpenCodeGoApiKey(), 'fallback-opencode-key');
+});

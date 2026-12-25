@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { CURSOR_MODEL_IDS, CURSOR_REGISTRY_MODELS, resolveCursorModelVariant, isCursorFullModelId } from '../../src/agent/cursor-runtime.ts';
+import { CURSOR_EFFORT_CHOICES, CURSOR_MODEL_IDS, CURSOR_REGISTRY_MODELS, resolveCursorModelVariant, isCursorFullModelId } from '../../src/agent/cursor-runtime.ts';
 import { buildArgs, buildResumeArgs } from '../../src/agent/args.ts';
 import { shouldResumeBucketSession } from '../../src/agent/spawn/resume.ts';
 
@@ -68,7 +68,24 @@ test('Cursor model inventory mirrors observed cursor-agent list-models support',
     // kept as a regrowth guard, but the assertions below are what carry meaning.
     // 237 -> 240 on 2026-09-02: glm-5.3 low/high/max, traceable to opencodex
     // src/adapters/cursor/catalog.ts:184-188.
-    assert.equal(CURSOR_MODEL_IDS.length, 258);
+    assert.equal(CURSOR_MODEL_IDS.length, 351);
+    assert.ok((CURSOR_EFFORT_CHOICES as readonly string[]).includes('minimal'));
+    for (const model of [
+        'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-haiku-5-5',
+        'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna',
+        'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-argon', 'grok-4.7',
+    ]) {
+        assert.ok((CURSOR_REGISTRY_MODELS as readonly string[]).includes(model), `missing registry model ${model}`);
+    }
+    assert.equal(resolveCursorModelVariant('claude-opus-5-6', 'high'), 'claude-opus-5-6-high');
+    assert.equal(resolveCursorModelVariant('gpt-6.3-astra', 'xhigh-fast'), 'gpt-6.3-astra-xhigh-fast');
+    assert.equal(resolveCursorModelVariant('gemini-4-neon', 'minimal'), 'gemini-4-neon-minimal');
+    assert.equal(isCursorFullModelId('gemini-4-neon-minimal'), true);
+    // Live-discovered models resolve variants when passed via knownModelIds.
+    const liveIds = new Set(['gpt-7-nova-low', 'gpt-7-nova-high', 'gpt-7-nova-high-fast']);
+    assert.equal(resolveCursorModelVariant('gpt-7-nova', 'high', liveIds), 'gpt-7-nova-high');
+    assert.equal(resolveCursorModelVariant('gpt-7-nova', 'max', liveIds), 'gpt-7-nova-high');
+    assert.equal(resolveCursorModelVariant('gpt-7-nova', 'none', liveIds), 'gpt-7-nova-low');
     assert.ok(CURSOR_MODEL_IDS.includes('glm-5.3-low'));
     assert.ok(CURSOR_MODEL_IDS.includes('glm-5.3-max'));
     assert.ok(CURSOR_MODEL_IDS.includes('composer-2.5-fast'));

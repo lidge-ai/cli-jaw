@@ -34,7 +34,8 @@ type BuildArgOptions = {
     agyCapabilities?: AgyCapabilities;
 };
 
-const KIRO_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+const KIRO_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const AGY_TIER_LABEL_SUFFIX = /\((?:None|Low|Medium|High|XHigh|Max)\)$/i;
 
 /**
  * Claude's `ultracode` tier.
@@ -69,6 +70,12 @@ export function normalizeClaudeEffort(effort: string | null | undefined): string
 function claudeEffortArgs(effort: string): string[] {
     const wire = normalizeClaudeEffort(effort);
     return wire && wire !== 'medium' ? ['--effort', wire] : [];
+}
+
+function agyEffortArgs(model: string, effort: string, options: BuildArgOptions): string[] {
+    if (!effort || AGY_TIER_LABEL_SUFFIX.test(model || '')) return [];
+    const caps = options.agyCapabilities;
+    return caps?.effort ? ['--effort', effort] : [];
 }
 
 function kiroEffortArgs(effort: string): string[] {
@@ -192,6 +199,7 @@ export function buildArgs(cli: string, model: string, effort: string, prompt: st
         case 'agy':
             return [...agyPrintArgs(prompt, options),
                 ...(model && model !== 'default' ? agyOptionalArgs(options, 'model', ['--model', model]) : []),
+                ...agyEffortArgs(model, effort, options),
                 ...agyOptionalArgs(options, 'printTimeout', ['--print-timeout', options.agyPrintTimeout || AGY_PRINT_TIMEOUT]),
                 ...(options.agyLogFile ? agyOptionalArgs(options, 'logFile', ['--log-file', options.agyLogFile]) : []),
                 ...(autoPerm ? agyOptionalArgs(options, 'dangerousSkipPermissions', ['--dangerously-skip-permissions']) : []),
@@ -253,6 +261,7 @@ export function buildArgs(cli: string, model: string, effort: string, prompt: st
         case 'grok':
             return ['-p', prompt || '',
                 ...(model && model !== 'default' ? ['-m', model] : []),
+                ...(effort ? ['--reasoning-effort', effort] : []),
                 '--output-format', 'streaming-json',
                 '--no-alt-screen',
                 ...(autoPerm ? ['--always-approve', '--permission-mode', 'bypassPermissions'] : [])];
@@ -262,6 +271,7 @@ export function buildArgs(cli: string, model: string, effort: string, prompt: st
             return ['run',
                 ...(model && model !== 'default' ? ['-m', model] : []),
                 ...(effort ? ['--variant', effort] : []),
+                ...(autoPerm ? ['--auto'] : []),
                 '--thinking',
                 '--format', 'json',
                 prompt || ''];
@@ -280,6 +290,7 @@ export function buildResumeArgs(cli: string, model: string, effort: string, sess
             return [...(sessionId ? ['--conversation', sessionId] : []),
                 ...agyPrintArgs(prompt, options),
                 ...(model && model !== 'default' ? agyOptionalArgs(options, 'model', ['--model', model]) : []),
+                ...agyEffortArgs(model, effort, options),
                 ...agyOptionalArgs(options, 'printTimeout', ['--print-timeout', options.agyPrintTimeout || AGY_PRINT_TIMEOUT]),
                 ...(options.agyLogFile ? agyOptionalArgs(options, 'logFile', ['--log-file', options.agyLogFile]) : []),
                 ...(autoPerm ? agyOptionalArgs(options, 'dangerousSkipPermissions', ['--dangerously-skip-permissions']) : []),
@@ -300,6 +311,7 @@ export function buildResumeArgs(cli: string, model: string, effort: string, sess
             return ['exec', 'resume',
                 ...(model && model !== 'default' ? ['--model', model] : []),
                 '-c', CODEXCLAW_PLUGIN_DISABLE_CONFIG,
+                ...(spark || !effort ? [] : ['-c', `model_reasoning_effort="${effort}"`]),
                 ...(spark ? [] : ['-c', 'model_reasoning_summary="detailed"']),
                 ...(spark ? [] : ['-c', 'hide_agent_reasoning=false']),
                 ...(spark ? [] : ['-c', 'show_raw_agent_reasoning=true']),
@@ -335,6 +347,7 @@ export function buildResumeArgs(cli: string, model: string, effort: string, sess
             return ['-p', prompt || '',
                 ...(sessionId ? ['--resume', sessionId] : []),
                 ...(model && model !== 'default' ? ['-m', model] : []),
+                ...(effort ? ['--reasoning-effort', effort] : []),
                 '--output-format', 'streaming-json',
                 '--no-alt-screen',
                 ...(autoPerm ? ['--always-approve', '--permission-mode', 'bypassPermissions'] : [])];
@@ -344,6 +357,7 @@ export function buildResumeArgs(cli: string, model: string, effort: string, sess
             return ['run', '-s', sessionId,
                 ...(model && model !== 'default' ? ['-m', model] : []),
                 ...(effort ? ['--variant', effort] : []),
+                ...(autoPerm ? ['--auto'] : []),
                 '--thinking',
                 '--format', 'json',
                 prompt || ''];

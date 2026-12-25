@@ -4,7 +4,9 @@ export interface AsideContext {
     host: 'local';
 }
 
-export type AsideThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type AsideThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultrabrowse';
+
+export type AsideSpeed = 'default' | 'standard' | 'fast' | 'ultrafast';
 
 export interface AsideModelEntry {
     /** Qualified provider/modelId; modelId itself may contain slashes. */
@@ -33,6 +35,7 @@ export interface AsideConfiguredDefault {
     modelId: string;
     thinkingLevel?: AsideThinkingLevel;
     fastMode?: boolean;
+    speed?: AsideSpeed;
 }
 
 export type AsideCatalogErrorCode =
@@ -63,4 +66,5 @@ export interface AsideSelection extends AsideContext {
     modelId: string;
     model: string;
     effort: AsideThinkingLevel | null;
+    speed?: AsideSpeed;
 }

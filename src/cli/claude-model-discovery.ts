@@ -12,6 +12,7 @@
  * Codex catalog already uses. This is a file read, so it does not violate the
  * "catalogs must never execute a CLI" rule in code-mode/providers/catalog.ts.
  */
+import { spawn } from 'node:child_process';
 import { createReadStream, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 
@@ -156,6 +157,191 @@ export async function readClaudeBundleCatalog(binaryPath: string): Promise<Claud
     }
 }
 
+const FAMILY_ALIASES: ReadonlySet<string> = new Set(['opus', 'sonnet', 'haiku', 'fable']);
+const FIRST_PARTY_ID_PATTERN = /^claude-[a-z0-9.-]+$/i;
+const PROBE_REQUEST_ID = 'jaw-probe-1';
+const PROBE_TIMEOUT_MS = 5_000;
+const PROBE_MAX_STDOUT_BYTES = 2 * 1024 * 1024;
+const PROBE_INITIALIZE_ARGS = [
+    '--print',
+    '--verbose',
+    '--output-format', 'stream-json',
+    '--input-format', 'stream-json',
+    '--no-session-persistence',
+    '--mcp-config', '{"mcpServers":{}}',
+    '--strict-mcp-config',
+    '--allowed-tools', '',
+    '--settings', '{"disableAllHooks":true}',
+] as const;
+
+function strip1mSuffix(value: string): { base: string; oneMillion: boolean } {
+    if (value.toLowerCase().endsWith('[1m]')) {
+        return { base: value.slice(0, -4).trim(), oneMillion: true };
+    }
+    return { base: value, oneMillion: false };
+}
+
+/**
+ * Parse `control_response.response.response.models` returned by Claude CLI's
+ * stdio JSON-RPC `initialize` request into a `ClaudeBundleCatalog`.
+ * Exported for unit tests.
+ */
+export function parseClaudeInitializeModels(models: unknown): ClaudeBundleCatalog | null {
+    if (!Array.isArray(models)) return null;
+    const firstParty = new Set<string>();
+    const aliases: Record<string, string> = {};
+    const oneMillion = new Set<string>();
+
+    for (const raw of models) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const entry = raw as Record<string, unknown>;
+        const rawValue = typeof entry['value'] === 'string' ? entry['value'].trim() : '';
+        const rawResolved = typeof entry['resolvedModel'] === 'string' ? entry['resolvedModel'].trim() : '';
+        const parsedValue = strip1mSuffix(rawValue);
+        const parsedResolved = strip1mSuffix(rawResolved);
+
+        const resolvedBase = parsedResolved.base;
+        const valueBase = parsedValue.base;
+
+        if (resolvedBase && FIRST_PARTY_ID_PATTERN.test(resolvedBase) && isOfferable(resolvedBase)) {
+            firstParty.add(resolvedBase);
+            if (parsedValue.oneMillion || parsedResolved.oneMillion) {
+                oneMillion.add(resolvedBase);
+            }
+        }
+        if (valueBase && FIRST_PARTY_ID_PATTERN.test(valueBase) && isOfferable(valueBase)) {
+            firstParty.add(valueBase);
+            if (parsedValue.oneMillion) {
+                oneMillion.add(valueBase);
+            }
+        }
+        const aliasKey = valueBase.toLowerCase();
+        if (FAMILY_ALIASES.has(aliasKey) && resolvedBase) {
+            if (!aliases[aliasKey]) aliases[aliasKey] = resolvedBase;
+        }
+    }
+
+    const offerable = [...firstParty].sort();
+    if (offerable.length === 0) return null;
+    return {
+        firstParty: offerable,
+        aliases,
+        oneMillion: [...oneMillion].filter(isOfferable).sort(),
+    };
+}
+
+/**
+ * Probe Claude Code's official stdio JSON-RPC `initialize` control request to
+ * discover models when the installed binary is a native/compiled executable
+ * (Claude Code 2.1.357+) whose JS bundle cannot be scanned on disk.
+ */
+export async function probeClaudeInitializeCatalog(
+    binaryPath: string,
+    timeoutMs = PROBE_TIMEOUT_MS,
+): Promise<ClaudeBundleCatalog | null> {
+    if (!binaryPath) return null;
+    return new Promise((resolve) => {
+        let settled = false;
+        let child: ReturnType<typeof spawn> | null = null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = (catalog: ClaudeBundleCatalog | null) => {
+            if (settled) return;
+            settled = true;
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (child) {
+                try { child.stdin?.end(); } catch { /* ignore */ }
+                try { child.kill('SIGTERM'); } catch { /* ignore */ }
+                child.unref();
+            }
+            resolve(catalog);
+        };
+
+        try {
+            const env: NodeJS.ProcessEnv = { ...process.env };
+            delete env['CLAUDECODE'];
+            env['ENABLE_CLAUDEAI_MCP_SERVERS'] = 'false';
+            env['CLAUDE_CODE_AUTO_CONNECT_IDE'] = '0';
+            env['CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL'] = '1';
+
+            child = spawn(binaryPath, [...PROBE_INITIALIZE_ARGS], {
+                stdio: ['pipe', 'pipe', 'ignore'],
+                env,
+            });
+        } catch {
+            finish(null);
+            return;
+        }
+
+        timer = setTimeout(() => finish(null), timeoutMs);
+        timer.unref();
+
+        child.on('error', () => finish(null));
+        child.on('close', () => finish(null));
+        child.stdin?.on('error', () => { /* ignore EPIPE if child exits early */ });
+
+        let buffer = '';
+        let totalBytes = 0;
+        child.stdout?.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            totalBytes += chunk.length;
+            if (totalBytes > PROBE_MAX_STDOUT_BYTES) {
+                finish(null);
+                return;
+            }
+            buffer += chunk.toString('utf8');
+            let newlineIdx = buffer.indexOf('\n');
+            while (newlineIdx !== -1) {
+                const line = buffer.slice(0, newlineIdx).trim();
+                buffer = buffer.slice(newlineIdx + 1);
+                if (line) {
+                    try {
+                        const parsed: unknown = JSON.parse(line);
+                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                            const frame = parsed as Record<string, unknown>;
+                            if (frame['type'] === 'control_response') {
+                                const resp = frame['response'];
+                                if (resp && typeof resp === 'object' && !Array.isArray(resp)) {
+                                    const respObj = resp as Record<string, unknown>;
+                                    if (respObj['request_id'] === PROBE_REQUEST_ID) {
+                                        if (respObj['subtype'] !== 'success') {
+                                            finish(null);
+                                            return;
+                                        }
+                                        const inner = respObj['response'];
+                                        const models = inner && typeof inner === 'object' && !Array.isArray(inner)
+                                            ? (inner as Record<string, unknown>)['models']
+                                            : undefined;
+                                        finish(parseClaudeInitializeModels(models));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    } catch {
+                        // Ignore non-JSON or unrelated stdout lines.
+                    }
+                }
+                newlineIdx = buffer.indexOf('\n');
+            }
+        });
+
+        const request = JSON.stringify({
+            type: 'control_request',
+            request_id: PROBE_REQUEST_ID,
+            request: { subtype: 'initialize' },
+        });
+        try {
+            child.stdin?.write(`${request}\n`);
+        } catch {
+            finish(null);
+        }
+    });
+}
+
 interface CachedCatalog {
     key: string;
     catalog: ClaudeBundleCatalog;
@@ -178,7 +364,8 @@ export async function resolveClaudeBundleCatalog(binaryPath: string): Promise<Cl
         return null;
     }
     if (cached && cached.key === key) return cached.catalog;
-    const catalog = await readClaudeBundleCatalog(binaryPath);
+    const catalog = (await readClaudeBundleCatalog(binaryPath))
+        ?? (await probeClaudeInitializeCatalog(binaryPath));
     if (!catalog) return null;
     cached = { key, catalog };
     return catalog;

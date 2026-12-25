@@ -182,10 +182,10 @@ test('admission callbacks and pending callers cannot mutate captured identity or
     assert.equal(second.session, first.session); assert.equal(f.creations.length, 1); second.release();
 });
 
-test('non-auto permissions fail before admission, cwd lookup, factory or force-new pool work', async t => {
+test('unsupported permissions fail before admission, cwd lookup, factory or force-new pool work', async t => {
     const f = fixture(t), first = await acquireGrokRuntime(f.options); first.release();
     let admissions = 0;
-    for (const permissions of ['safe', [], ['auto'], ['read'], undefined, null, 'AUTO', true]) {
+    for (const permissions of [[], ['auto'], ['read'], undefined, null, 'AUTO', true]) {
         await assert.rejects(acquireGrokRuntime({ ...f.options, forceNew: true,
             key: { ...f.options.key, cwd: '/fixture/does-not-exist', permissions },
             canAcquire: () => { admissions++; return true; },

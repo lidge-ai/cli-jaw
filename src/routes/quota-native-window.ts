@@ -10,9 +10,18 @@ export interface NativeQuotaWindow {
     percent: number;
     resetsAt: string | null;
 }
+export interface NativeCodexCredits {
+    hasCredits: boolean;
+    unlimited: boolean;
+    balance?: string;
+}
 export interface NativeUsageWindows {
     windows: NativeQuotaWindow[];
     resetCredits?: number;
+    nextExpiresAt?: string;
+    nextCreditId?: string;
+    ordinaryUsageAllowed?: boolean;
+    credits?: NativeCodexCredits;
 }
 
 function codexReset(value: unknown): string | null {
@@ -20,6 +29,14 @@ function codexReset(value: unknown): string | null {
     if (seconds === undefined || seconds <= 0) return null;
     const date = new Date(seconds * 1000);
     return Number.isFinite(date.getTime()) ? quotaResetIso(date.toISOString()) : null;
+}
+function codexResetOrIso(value: unknown): string | null {
+    const fromSeconds = codexReset(value);
+    if (fromSeconds) return fromSeconds;
+    if (typeof value === 'string' && value.trim() && !/^[+-]?\d+(\.\d+)?$/.test(value.trim())) {
+        return quotaResetIso(value);
+    }
+    return null;
 }
 function duration(window: RecordValue | null): number | undefined {
     const seconds = window?.['limit_window_seconds'];
@@ -42,6 +59,81 @@ function appendCodex(out: NativeQuotaWindow[], label: string, window: RecordValu
     const usage = percent(window?.['used_percent']);
     if (usage !== undefined) out.push({ label, percent: usage, resetsAt: codexReset(window?.['reset_at']) });
 }
+function appendCodexIndividualLimit(out: NativeQuotaWindow[], rawLimitObj: unknown): void {
+    const ind = record(rawLimitObj);
+    if (!ind) return;
+    const limitVal = ind['limit'];
+    if (limitVal !== undefined && limitVal !== null) {
+        if (typeof limitVal === 'string' && limitVal.trim().toLowerCase() === 'unlimited') return;
+        const finiteLimit = quotaNumber(limitVal);
+        if (finiteLimit === undefined || finiteLimit <= 0) return;
+    }
+    let usage = percent(ind['used_percent'] ?? ind['usedPercent']);
+    if (usage === undefined) {
+        const remaining = quotaNumber(ind['remaining_percent'] ?? ind['remainingPercent']);
+        if (remaining !== undefined) usage = percent(100 - remaining);
+    }
+    if (usage === undefined) return;
+    const resetsAt = codexResetOrIso(ind['reset_at'] ?? ind['resets_at'] ?? ind['resetsAt']);
+    out.push({ label: 'Monthly credit limit', percent: usage, resetsAt });
+}
+function extractCodexCredits(body: RecordValue, rate: RecordValue | null): NativeCodexCredits | undefined {
+    const raw = record(rate?.['credits'] ?? body['credits']);
+    if (!raw) return undefined;
+    const hasCreditsRaw = raw['has_credits'] ?? raw['hasCredits'];
+    const unlimitedRaw = raw['unlimited'];
+    if (typeof hasCreditsRaw !== 'boolean' || typeof unlimitedRaw !== 'boolean') return undefined;
+    const reachedRaw = rate?.['rate_limit_reached_type'] ?? rate?.['rateLimitReachedType']
+        ?? body['rate_limit_reached_type'] ?? body['rateLimitReachedType'];
+    const reached = typeof reachedRaw === 'string' ? reachedRaw.trim() : '';
+    const depleted = reached === 'workspace_owner_credits_depleted'
+        || reached === 'workspace_member_credits_depleted';
+    const spendControlReached = (rate?.['spend_control_reached'] ?? rate?.['spendControlReached']
+        ?? body['spend_control_reached'] ?? body['spendControlReached']) === true;
+    const spendLimit = spendControlReached
+        || reached === 'workspace_owner_usage_limit_reached'
+        || reached === 'workspace_member_usage_limit_reached';
+    let balance: string | undefined;
+    if (typeof raw['balance'] === 'string') {
+        const trimmed = raw['balance'].trim();
+        if (trimmed && trimmed.length <= 64) balance = trimmed;
+    } else if (typeof raw['balance'] === 'number' && Number.isFinite(raw['balance'])) {
+        balance = String(raw['balance']);
+    }
+    return {
+        hasCredits: hasCreditsRaw && !depleted && !spendLimit,
+        unlimited: unlimitedRaw,
+        ...(balance !== undefined ? { balance } : {}),
+    };
+}
+function extractNextResetCredit(resetObj: RecordValue | null): { nextExpiresAt?: string; nextCreditId?: string } {
+    const list = Array.isArray(resetObj?.['credits']) ? resetObj['credits'] : [];
+    let best: { id?: string; expiresSec: number; expiresIso?: string } | null = null;
+    for (const entry of list) {
+        const item = record(entry);
+        if (!item) continue;
+        const status = typeof item['status'] === 'string' ? item['status'].trim().toLowerCase() : undefined;
+        if (status !== undefined && status !== '' && status !== 'available') continue;
+        const id = typeof item['id'] === 'string' && item['id'].trim() ? item['id'].trim() : undefined;
+        const rawExp = item['expires_at'] ?? item['expiresAt'];
+        const expNum = quotaNumber(rawExp);
+        const expiresIso = codexResetOrIso(rawExp);
+        const expiresSec = expNum !== undefined && expNum > 0
+            ? expNum
+            : expiresIso
+                ? Math.floor(Date.parse(expiresIso) / 1000)
+                : Number.MAX_SAFE_INTEGER;
+        if (!id && !expiresIso) continue;
+        if (!best || expiresSec < best.expiresSec) {
+            best = { ...(id ? { id } : {}), expiresSec, ...(expiresIso ? { expiresIso } : {}) };
+        }
+    }
+    if (!best) return {};
+    return {
+        ...(best.expiresIso ? { nextExpiresAt: best.expiresIso } : {}),
+        ...(best.id ? { nextCreditId: best.id } : {}),
+    };
+}
 
 export function parseCodexUsageWindows(payload: unknown): NativeUsageWindows | null {
     const body = record(payload);
@@ -61,6 +153,10 @@ export function parseCodexUsageWindows(payload: unknown): NativeUsageWindows | n
     const month = primaryMonthly && primaryUsage !== undefined ? primary : tertiary;
     if (!monthlyOnly) appendCodex(windows, '7-day', weekly);
     appendCodex(windows, '30-day', month);
+    appendCodexIndividualLimit(
+        windows,
+        rate?.['individual_limit'] ?? rate?.['individualLimit'] ?? body['individual_limit'] ?? body['individualLimit'],
+    );
     const additional = Array.isArray(body['additional_rate_limits']) ? body['additional_rate_limits'] : [];
     const spark = additional.map(record).find(entry => {
         const name = String(entry?.['limit_name'] ?? '').toLowerCase();
@@ -76,11 +172,28 @@ export function parseCodexUsageWindows(payload: unknown): NativeUsageWindows | n
                     && Number.isFinite(window['limit_window_seconds'])
                     && window['limit_window_seconds'] >= 86400)));
     appendCodex(windows, 'GPT-5.3-Codex-Spark Weekly', sparkWeekly ?? null);
-    const credits = record(body['rate_limit_reset_credits'])?.['available_count'];
-    const resetCredits = typeof credits === 'number' && Number.isFinite(credits) && credits >= 0
-        ? credits : undefined;
-    if (!windows.length && resetCredits === undefined) return null;
-    return { windows, ...(resetCredits !== undefined ? { resetCredits } : {}) };
+    const resetObj = record(body['rate_limit_reset_credits'] ?? body['rateLimitResetCredits']);
+    const creditsCount = resetObj?.['available_count'] ?? resetObj?.['availableCount'];
+    const resetCredits = typeof creditsCount === 'number' && Number.isFinite(creditsCount) && creditsCount >= 0
+        ? creditsCount : undefined;
+    const nextReset = extractNextResetCredit(resetObj);
+    const rawOrdinary = body['ordinary_usage_allowed'] ?? body['ordinaryUsageAllowed'];
+    const ordinaryUsageAllowed = typeof rawOrdinary === 'boolean' ? rawOrdinary : undefined;
+    const credits = extractCodexCredits(body, rate);
+    if (
+        !windows.length
+        && resetCredits === undefined
+        && credits === undefined
+        && ordinaryUsageAllowed === undefined
+    ) return null;
+    return {
+        windows,
+        ...(resetCredits !== undefined ? { resetCredits } : {}),
+        ...(nextReset.nextExpiresAt !== undefined ? { nextExpiresAt: nextReset.nextExpiresAt } : {}),
+        ...(nextReset.nextCreditId !== undefined ? { nextCreditId: nextReset.nextCreditId } : {}),
+        ...(ordinaryUsageAllowed !== undefined ? { ordinaryUsageAllowed } : {}),
+        ...(credits !== undefined ? { credits } : {}),
+    };
 }
 
 function modelLabel(name: string): string {
@@ -88,9 +201,50 @@ function modelLabel(name: string): string {
     return lower.includes('fable') ? 'Fable' : lower.includes('opus') ? 'Opus'
         : lower.includes('sonnet') ? 'Sonnet' : name;
 }
+function readSpendMoney(value: unknown): { amountMinor: number; currency: string; exponent: number } | null {
+    const obj = record(value);
+    if (!obj) return null;
+    const amountMinor = quotaNumber(obj['amount_minor']);
+    const currency = typeof obj['currency'] === 'string' ? obj['currency'].trim() : '';
+    const exponent = quotaNumber(obj['exponent']);
+    if (
+        amountMinor === undefined || amountMinor < 0 || !Number.isInteger(amountMinor)
+        || !currency
+        || exponent === undefined || exponent < 0 || !Number.isInteger(exponent)
+    ) return null;
+    return { amountMinor, currency, exponent };
+}
+function percentFromAmounts(used: number | undefined, limit: number | undefined): number | undefined {
+    if (used === undefined || limit === undefined || used < 0 || limit <= 0) return undefined;
+    return percent((used / limit) * 100);
+}
+function readClaudeSpendPercent(source: RecordValue): number | undefined {
+    const spend = record(source['spend']);
+    if (spend && spend['enabled'] === true) {
+        const used = readSpendMoney(spend['used']);
+        const limit = readSpendMoney(spend['limit']);
+        if (used && limit && used.currency === limit.currency && used.exponent === limit.exponent) {
+            const computed = percentFromAmounts(used.amountMinor, limit.amountMinor);
+            if (computed !== undefined) return computed;
+        }
+    }
+    const extra = record(source['extra_usage']);
+    if (extra && extra['is_enabled'] === true) {
+        const fromAmounts = percentFromAmounts(
+            quotaNumber(extra['used_credits']),
+            quotaNumber(extra['monthly_limit']),
+        );
+        if (fromAmounts !== undefined) return fromAmounts;
+        const rawUtil = quotaNumber(extra['utilization']);
+        if (rawUtil !== undefined && rawUtil >= 0) return percent(rawUtil);
+    }
+    return undefined;
+}
 export function parseClaudeUsageWindows(payload: unknown): NativeUsageWindows | null {
     const body = record(payload);
     if (!body) return null;
+    if (body['rate_limits_available'] === false) return null;
+    const source = record(body['rate_limits']) ?? body;
     const windows: NativeQuotaWindow[] = [];
     const knownModels = new Set<string>();
     for (const [key, label, model] of [
@@ -99,13 +253,13 @@ export function parseClaudeUsageWindows(payload: unknown): NativeUsageWindows | 
         ['seven_day_opus', '7-day Opus', 'Opus'],
         ['seven_day_fable', '7-day Fable', 'Fable'],
     ] as const) {
-        const bucket = record(body[key]);
+        const bucket = record(source[key]);
         const usage = percent(bucket?.['utilization']);
         if (usage === undefined) continue;
         windows.push({ label, percent: usage, resetsAt: quotaResetIso(bucket?.['resets_at']) });
         if (model) knownModels.add(model.toLowerCase());
     }
-    const limits = Array.isArray(body['limits']) ? body['limits'] : [];
+    const limits = Array.isArray(source['limits']) ? source['limits'] : [];
     for (const value of limits) {
         const limit = record(value);
         if (String(limit?.['kind'] ?? '').trim().toLowerCase() !== 'weekly_scoped') continue;
@@ -117,6 +271,24 @@ export function parseClaudeUsageWindows(payload: unknown): NativeUsageWindows | 
         if (knownModels.has(label.toLowerCase())) continue;
         knownModels.add(label.toLowerCase());
         windows.push({ label: `7-day ${label}`, percent: usage, resetsAt: quotaResetIso(limit?.['resets_at']) });
+    }
+    const modelScoped = Array.isArray(source['model_scoped']) ? source['model_scoped'] : [];
+    for (const value of modelScoped) {
+        const entry = record(value);
+        const rawLabel = String(entry?.['display_name'] ?? '').trim();
+        const usage = percent(entry?.['utilization'] ?? entry?.['percent']);
+        if (!rawLabel || usage === undefined) continue;
+        const label = modelLabel(rawLabel);
+        if (knownModels.has(label.toLowerCase())) continue;
+        knownModels.add(label.toLowerCase());
+        windows.push({ label: `7-day ${label}`, percent: usage, resetsAt: quotaResetIso(entry?.['resets_at']) });
+    }
+    const spendPercent = readClaudeSpendPercent(source);
+    if (spendPercent !== undefined) {
+        const spendResetsAt = quotaResetIso(
+            record(source['spend'])?.['resets_at'] ?? record(source['extra_usage'])?.['resets_at'],
+        );
+        windows.push({ label: 'Monthly spend', percent: spendPercent, resetsAt: spendResetsAt });
     }
     return windows.length ? { windows } : null;
 }

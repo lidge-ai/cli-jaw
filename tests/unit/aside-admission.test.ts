@@ -328,6 +328,7 @@ test('complete resume identity includes account, host, provider, model, effort, 
     assert.notEqual(key, buildAsideResumeKey({ ...selection, provider: 'q' }, '/owned', 'safe'));
     assert.notEqual(key, buildAsideResumeKey({ ...selection, modelId: 'changed' }, '/owned', 'safe'));
     assert.notEqual(key, buildAsideResumeKey({ ...selection, effort: null }, '/owned', 'safe'));
+    assert.notEqual(key, buildAsideResumeKey({ ...selection, speed: 'fast' }, '/owned', 'safe'));
     assert.notEqual(key, buildAsideResumeKey(selection, '/other', 'safe'));
     assert.notEqual(key, buildAsideResumeKey(selection, '/owned', 'auto'));
     assert.equal(asideAdmissionError(true, {}, 'safe'), null);

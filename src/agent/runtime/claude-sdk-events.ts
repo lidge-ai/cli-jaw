@@ -16,7 +16,21 @@ const FAILURE_REASONS: Partial<Record<string, string>> = {
     api_error: 'the Claude API returned an error', image_error: 'an image could not be processed',
     hook_stopped: 'a hook stopped the turn', stop_hook_prevented: 'a stop hook prevented completion',
     malformed_tool_use_exhausted: 'repeated malformed tool calls', turn_setup_failed: 'the turn could not be set up',
+    schema_enforcement_failed: 'the response could not satisfy the required output schema',
+    structured_output_retry_exhausted: 'could not produce the requested structured output',
+    tool_deferred_unavailable: 'a deferred tool is no longer available',
 };
+
+function thinkingTitle(part: Obj): string {
+    for (const key of ['thinking_title', 'title'] as const) {
+        const raw = part[key];
+        if (typeof raw === 'string') {
+            const trimmed = raw.trim();
+            if (trimmed) return trimmed;
+        }
+    }
+    return '';
+}
 
 /**
  * A failed turn's reason in words, from the SDK's closed vocabularies only
@@ -57,6 +71,9 @@ export class ClaudeSdkEvents {
     /** A limit row is open this turn; only then is "allowed" news worth a row. */
     private rateLimitShown = false;
     private lastUsage: Record<string, number> | null = null;
+    private lastCacheCreationTokens = 0;
+    private activeModel: string | null = null;
+    private readonly thinkingTitles = new Map<string, string>();
     /** Set by result() for a failed turn; the session hands it to the terminal diagnostic. */
     failureText: string | null = null;
     /** Latest context occupancy this turn reported (compaction or result); read after the result. */
@@ -115,10 +132,12 @@ export class ClaudeSdkEvents {
     continueAfterResult(): void {
         this.messages.retire();
         this.tools.clear();
+        this.thinkingTitles.clear();
         this.observationLimited = false;
         this.outcome = undefined;
         this.failureText = null;
         this.lastUsage = null;
+        this.lastCacheCreationTokens = 0;
         this.rateLimitShown = false;
     }
 
@@ -145,8 +164,9 @@ export class ClaudeSdkEvents {
         if (frame['result'] !== undefined && frame['result'] !== null && typeof frame['result'] !== 'string') malformed();
         // Only a known success promotes a final: a future subtype fails the turn closed
         // rather than being guessed from is_error, and the turn still settles.
-        const failed = !resultTypes.has(subtype) || subtype !== 'success' || frame['is_error'] === true;
         const reason = typeof frame['terminal_reason'] === 'string' ? frame['terminal_reason'] : null;
+        const failed = !resultTypes.has(subtype) || subtype !== 'success' || frame['is_error'] === true
+            || reason === 'schema_enforcement_failed';
         if (segment) {
             // Usage and the outcome belong to the logical turn's last result; the transcript stays open.
             if (failed) this.notice('segment:' + (++this.noticeSeq), 'Claude notice', 'error', describeClaudeFailure(subtype, reason));
@@ -175,6 +195,13 @@ export class ClaudeSdkEvents {
             if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) malformed();
             tokens[field] = value;
         }
+        const cacheCreation = usage['cache_creation_input_tokens'];
+        if (cacheCreation !== undefined && cacheCreation !== null) {
+            if (typeof cacheCreation !== 'number' || !Number.isSafeInteger(cacheCreation) || cacheCreation < 0) malformed();
+            this.lastCacheCreationTokens = cacheCreation;
+        } else {
+            this.lastCacheCreationTokens = 0;
+        }
         // Cache creation and monetary metadata remain session-owned; this is the
         // canonical per-turn usage snapshot, never a sum of assistant frames.
         if (Object.keys(tokens).length) {
@@ -185,10 +212,30 @@ export class ClaudeSdkEvents {
 
     private modelWindow(raw: unknown): void {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-        const first = Object.values(raw as Obj)[0];
-        const window = first && typeof first === 'object' ? (first as Obj)['contextWindow'] : undefined;
+        const entries = Object.entries(raw as Obj);
+        if (entries.length === 0) return;
+        const active = this.activeModel;
+        let matched: unknown;
+        if (active) {
+            const exact = entries.find(([key]) => key === active);
+            if (exact) {
+                matched = exact[1];
+            } else {
+                const activeBase = active.replace(/\[1m\]$/i, '').toLowerCase();
+                const loose = entries.find(([key]) => key.replace(/\[1m\]$/i, '').toLowerCase() === activeBase);
+                if (loose) matched = loose[1];
+            }
+        }
+        const entry = matched ?? entries[0]?.[1];
+        const window = entry && typeof entry === 'object' ? (entry as Obj)['contextWindow'] : undefined;
         const modelContextWindow = typeof window === 'number' && Number.isSafeInteger(window) && window > 0 ? window : null;
-        const used = this.lastUsage ? (this.lastUsage['input_tokens'] ?? 0) + (this.lastUsage['cached_input_tokens'] ?? 0) : null;
+        const hasTokens = this.lastUsage !== null || this.lastCacheCreationTokens > 0;
+        const used = hasTokens
+            ? (this.lastUsage?.['input_tokens'] ?? 0)
+                + (this.lastUsage?.['cached_input_tokens'] ?? 0)
+                + this.lastCacheCreationTokens
+                + (this.lastUsage?.['output_tokens'] ?? 0)
+            : null;
         if (used !== null && used > 0) this.contextUsage = { totalTokens: used, modelContextWindow };
     }
 
@@ -200,6 +247,11 @@ export class ClaudeSdkEvents {
     /** Compaction, API retries, hooks and warnings, mapped onto tool rows the transcript already renders. */
     private system(frame: Obj): void {
         const subtype = typeof frame['subtype'] === 'string' ? frame['subtype'] : '';
+        if (subtype === 'init') {
+            const model = frame['model'];
+            if (typeof model === 'string' && model.trim()) this.activeModel = model.trim();
+            return;
+        }
         if (subtype === 'compact_boundary') {
             const meta = object(frame['compact_metadata']);
             const pre = meta['pre_tokens'], post = meta['post_tokens'];
@@ -251,6 +303,8 @@ export class ClaudeSdkEvents {
         const type = string(event['type']);
         if (type === 'message_start') {
             const message = object(event['message']);
+            const model = message['model'];
+            if (typeof model === 'string' && model.trim()) this.activeModel = model.trim();
             this.messages.start(identity(message['id'])); return;
         }
         if (type === 'message_delta') { object(event['delta']); return; }
@@ -270,10 +324,30 @@ export class ClaudeSdkEvents {
         }
         const delta = object(event['delta']), kind = string(delta['type']);
         if (!['text_delta', 'thinking_delta', 'input_json_delta'].includes(kind)) return;
-        const value = string(delta[kind === 'text_delta' ? 'text' : kind === 'thinking_delta' ? 'thinking' : 'partial_json']);
         if (!block) malformed();
         const expected = kind === 'text_delta' ? 'text' : kind === 'thinking_delta' ? 'thinking' : 'tool_use';
         if (block.type !== expected) malformed();
+        if (kind === 'thinking_delta') {
+            const title = thinkingTitle(delta);
+            const rawThinking = delta['thinking'] === undefined && title ? '' : string(delta['thinking']);
+            if (block.stopped || block.snapshotted) return;
+            const titleKey = `${id}:${at}`;
+            const prevTitle = this.thinkingTitles.get(titleKey);
+            let chunk = '';
+            if (title && prevTitle !== title) {
+                this.thinkingTitles.set(titleKey, title);
+                if (!block.text) {
+                    chunk = rawThinking ? `${title}\n\n${rawThinking}` : title;
+                } else {
+                    chunk = rawThinking ? `\n\n${title}\n\n${rawThinking}` : `\n\n${title}`;
+                }
+            } else if (rawThinking) {
+                chunk = prevTitle && block.text === prevTitle ? `\n\n${rawThinking}` : rawThinking;
+            }
+            if (chunk) { this.messages.write(block, chunk, true); this.publishText(id, at, block); }
+            return;
+        }
+        const value = string(delta[kind === 'text_delta' ? 'text' : 'partial_json']);
         if (block.stopped || block.snapshotted) return;
         if (kind === 'input_json_delta') this.messages.appendJson(block, value);
         else { this.messages.write(block, value, true); this.publishText(id, at, block); }
@@ -281,6 +355,8 @@ export class ClaudeSdkEvents {
 
     private assistant(frame: Obj): void {
         const message = object(frame['message']), id = identity(message['id']);
+        const model = message['model'];
+        if (typeof model === 'string' && model.trim()) this.activeModel = model.trim();
         const parts = content(message['content']);
         this.messages.message(id);
         const uuid = frame['uuid'] === undefined ? undefined : identity(frame['uuid']);
@@ -298,8 +374,19 @@ export class ClaudeSdkEvents {
         const kind = string(raw['type']);
         const block = this.messages.block(id, at, kind, streamed);
         if (streamed && (block.stopped || block.snapshotted)) return;
-        if (kind === 'text' || kind === 'thinking') {
-            this.messages.write(block, string(raw[kind === 'text' ? 'text' : 'thinking']), false);
+        if (kind === 'text') {
+            this.messages.write(block, string(raw['text']), false);
+            this.publishText(id, at, block);
+        } else if (kind === 'thinking') {
+            const title = thinkingTitle(raw);
+            const rawThinking = raw['thinking'] === undefined && title ? '' : string(raw['thinking']);
+            let combined = rawThinking;
+            if (title) {
+                if (!rawThinking.trim()) combined = title;
+                else if (!rawThinking.trimStart().startsWith(title)) combined = `${title}\n\n${rawThinking}`;
+                this.thinkingTitles.set(`${id}:${at}`, title);
+            }
+            this.messages.write(block, combined, false);
             this.publishText(id, at, block);
         } else if (kind === 'tool_use') {
             const toolId = identity(raw['id']), name = identity(raw['name']);

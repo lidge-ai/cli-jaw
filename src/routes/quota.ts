@@ -4,7 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import { join } from 'path';
 import { resolveHomePath } from '../core/path-expand.js';
-import { probeGrokModels } from '../core/probe-exec.js';
+import { probeExec, probeGrokModels } from '../core/probe-exec.js';
 import { stripUndefined } from '../core/strip-undefined.js';
 import { createHash } from 'node:crypto';
 import { parseClaudeUsageWindows, parseCodexUsageWindows, type NativeUsageWindows } from './quota-native-window.js';
@@ -186,7 +186,7 @@ export async function fetchClaudeUsage(creds: ClaudeCredsLike | null | undefined
                     headers: {
                         'Accept': 'application/json, text/plain, */*',
                         'Content-Type': 'application/json',
-                        'User-Agent': 'claude-cli/2.1.63 (external, cli)',
+                        'User-Agent': 'claude-cli/2.1.357 (external, cli)',
                         'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05',
                         'Authorization': `Bearer ${token}`,
                     }, signal,
@@ -357,16 +357,63 @@ function grokUserIdFromAccessToken(token: string): string | undefined {
     } catch { return undefined; }
 }
 
-function readGrokTokenCandidates(homeDir = os.homedir()): GrokTokenCandidate[] {
+const GROK_ALT_AUTH_ENV_VARS = [
+    'XAI_API_KEY',
+    'GROK_API_KEY',
+    'GROK_BASE_URL',
+    'GROK_API_BASE_URL',
+    'GROK_ENDPOINT',
+    'GROK_AUTH_TOKEN',
+    'GROK_OIDC_ISSUER',
+    'GROK_OIDC_CLIENT_ID',
+    'GROK_OAUTH2_ISSUER',
+    'GROK_OAUTH2_CLIENT_ID',
+    'GROK_OAUTH2_PRINCIPAL_TYPE',
+    'GROK_OAUTH2_PRINCIPAL_ID',
+    'GROK_AUTH_PROVIDER_COMMAND',
+    'GROK_LOCAL_AUTH',
+    'GROK_CLI_CHAT_PROXY_BASE_URL',
+    'GROK_MODELS_BASE_URL',
+    'GROK_CONFIG',
+    'GROK_CONFIG_PATH',
+] as const;
+
+const GROK_CUSTOM_TOML_SECTION_RE = /^\s*(?:\[\[?\s*)?["']?(?:auth|grok_com_config|endpoints)["']?\s*[.\]=]/m;
+
+export function hasGrokAltAuthEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+    return GROK_ALT_AUTH_ENV_VARS.some((name) => {
+        const value = env[name];
+        return typeof value === 'string' && value.trim().length > 0;
+    });
+}
+
+function hasGrokCustomTomlConfig(grokDir: string): boolean {
+    for (const file of ['config.toml', 'managed_config.toml', 'requirements.toml']) {
+        try {
+            const text = fs.readFileSync(join(grokDir, file), 'utf8');
+            if (GROK_CUSTOM_TOML_SECTION_RE.test(text)) return true;
+        } catch { /* missing config file is normal */ }
+    }
+    return false;
+}
+
+function readGrokTokenCandidates(homeDir = os.homedir(), env: NodeJS.ProcessEnv = process.env): GrokTokenCandidate[] {
+    if (hasGrokAltAuthEnv(env)) return [];
+    const grokDir = join(homeDir, '.grok');
+    if (hasGrokCustomTomlConfig(grokDir)) return [];
     const candidates: GrokTokenCandidate[] = [];
     try {
-        const authPath = join(homeDir, '.grok', 'auth.json');
-        const data = asQuotaRecord(JSON.parse(fs.readFileSync(authPath, 'utf8')));
+        const authPath = join(grokDir, 'auth.json');
+        const raw = fs.readFileSync(authPath, 'utf8').replace(/^\uFEFF/, '');
+        const data = asQuotaRecord(JSON.parse(raw));
         const entries = Object.entries(data ?? {})
             .sort(([a], [b]) => Number(!a.startsWith('https://auth.x.ai::')) - Number(!b.startsWith('https://auth.x.ai::')));
         for (const [scope, value] of entries) {
             const entry = asQuotaRecord(value);
             if (!entry || typeof entry['key'] !== 'string' || !entry['key'].trim()) continue;
+            if (typeof entry['auth_mode'] === 'string' && entry['auth_mode'].trim().toLowerCase() === 'api_key') {
+                continue;
+            }
             const token = entry['key'].trim();
             const userId = typeof entry['user_id'] === 'string' && entry['user_id'].trim()
                 ? entry['user_id'].trim() : grokUserIdFromAccessToken(token);
@@ -379,7 +426,8 @@ function readGrokTokenCandidates(homeDir = os.homedir()): GrokTokenCandidate[] {
         }
     } catch { /* native auth is optional */ }
     try {
-        const data = asQuotaRecord(JSON.parse(fs.readFileSync(join(homeDir, '.progrok', 'auth.json'), 'utf8')));
+        const raw = fs.readFileSync(join(homeDir, '.progrok', 'auth.json'), 'utf8').replace(/^\uFEFF/, '');
+        const data = asQuotaRecord(JSON.parse(raw));
         if (typeof data?.['accessToken'] === 'string' && data['accessToken'].trim()) {
             const token = data['accessToken'].trim();
             const userId = grokUserIdFromAccessToken(token);
@@ -493,16 +541,21 @@ export function parseGrokCreditsGrpcWeb(buf: Buffer, now = new Date()): Pick<Gro
 }
 
 export function parseGrokCreditsResponse(value: unknown): {
-    percent: number; periodEnd?: string;
+    percent: number; periodEnd?: string; periodLabel: 'weekly' | 'monthly';
 } | null {
     const config = asQuotaRecord(asQuotaRecord(value)?.['config']);
     const period = asQuotaRecord(config?.['currentPeriod']);
-    if (!config || period?.['type'] !== 'USAGE_PERIOD_TYPE_WEEKLY') return null;
+    const periodType = period?.['type'];
+    if (
+        !config
+        || (periodType !== 'USAGE_PERIOD_TYPE_WEEKLY' && periodType !== 'USAGE_PERIOD_TYPE_MONTHLY')
+    ) return null;
     const percent = config['creditUsagePercent'] === undefined
         ? 0 : quotaPercent(config['creditUsagePercent']);
     if (percent === undefined) return null;
-    const periodEnd = quotaResetIso(period['end']);
-    return { percent, ...(periodEnd ? { periodEnd } : {}) };
+    const periodEnd = quotaResetIso(period?.['end']);
+    const periodLabel = periodType === 'USAGE_PERIOD_TYPE_MONTHLY' ? 'monthly' : 'weekly';
+    return { percent, ...(periodEnd ? { periodEnd } : {}), periodLabel };
 }
 
 type GrokWeeklyCredits = Pick<GrokBillingData, 'percent' | 'periodEnd' | 'periodLabel' | 'source'>;
@@ -523,7 +576,7 @@ async function fetchGrokWeeklyCreditsJson(candidate: GrokTokenCandidate): Promis
         });
         if (!response.ok) return null;
         const parsed = parseGrokCreditsResponse(await readQuotaJson(response));
-        return parsed ? { ...parsed, periodLabel: 'weekly', source: 'grok:cli-chat-proxy-billing-credits' } : null;
+        return parsed ? { ...parsed, source: 'grok:cli-chat-proxy-billing-credits' } : null;
     } catch { return null; }
 }
 
@@ -583,8 +636,88 @@ async function fetchGrokMonthlyBilling(candidate: GrokTokenCandidate): Promise<G
     } catch { return null; }
 }
 
-export async function fetchGrokBilling(homeDir = os.homedir()): Promise<GrokBillingData | null> {
-    const tokens = readGrokTokenCandidates(homeDir);
+export function parseGrokCliUsageJson(value: unknown): GrokBillingData | null {
+    const credits = parseGrokCreditsResponse(value);
+    if (credits) {
+        return {
+            tier: 'SuperGrok',
+            limit: 100,
+            used: credits.percent,
+            percent: credits.percent,
+            periodLabel: credits.periodLabel,
+            ...(credits.periodEnd ? { periodEnd: credits.periodEnd } : {}),
+            email: null,
+            source: 'grok:cli-usage-json',
+        };
+    }
+    const root = asQuotaRecord(value);
+    if (!root) return null;
+    const body = asQuotaRecord(root['usage'] ?? root['credits'] ?? root['billing'] ?? root['config']) ?? root;
+    let percent = quotaPercent(
+        body['creditUsagePercent'] ?? body['usedPercent'] ?? body['used_percent'] ?? body['percent'],
+    );
+    let limitVal = quotaNumber(asQuotaRecord(body['monthlyLimit'])?.['val'] ?? body['limit']);
+    let usedVal = quotaNumber(asQuotaRecord(body['used'])?.['val'] ?? body['used']);
+    if (percent === undefined && usedVal !== undefined && limitVal !== undefined && limitVal > 0) {
+        percent = quotaPercent((usedVal / limitVal) * 100);
+    }
+    if (percent === undefined) return null;
+    if (limitVal === undefined || limitVal <= 0) {
+        limitVal = 100;
+        usedVal = percent;
+    } else if (usedVal === undefined) {
+        usedVal = Math.round((percent / 100) * limitVal);
+    }
+    const currentPeriod = asQuotaRecord(body['currentPeriod']);
+    const rawPeriod = String(
+        body['periodLabel'] ?? body['period'] ?? body['periodType'] ?? currentPeriod?.['type'] ?? '',
+    ).trim().toLowerCase();
+    const periodLabel = rawPeriod.includes('month') ? 'monthly' : 'weekly';
+    const periodEnd = quotaResetIso(
+        body['periodEnd'] ?? body['resetsAt'] ?? body['resets_at'] ?? body['resetAt']
+        ?? body['billingPeriodEnd'] ?? currentPeriod?.['end'],
+    );
+    const tier = typeof body['tier'] === 'string' && body['tier'].trim()
+        ? body['tier'].trim()
+        : typeof body['plan'] === 'string' && body['plan'].trim()
+            ? body['plan'].trim()
+            : 'SuperGrok';
+    const email = typeof body['email'] === 'string' ? body['email']
+        : typeof root['email'] === 'string' ? root['email'] : null;
+    return {
+        tier,
+        limit: limitVal,
+        used: usedVal,
+        percent,
+        periodLabel,
+        ...(periodEnd ? { periodEnd } : {}),
+        email,
+        source: 'grok:cli-usage-json',
+    };
+}
+
+export function fetchGrokCliUsageFallback(
+    binary = 'grok',
+    env: NodeJS.ProcessEnv = process.env,
+): GrokBillingData | null {
+    const res = probeExec(binary, ['usage', '--json'], {
+        timeout: 5000,
+        maxBuffer: 256 * 1024,
+        env,
+    });
+    if (res.status !== 0 || !res.stdout.trim()) return null;
+    try {
+        return parseGrokCliUsageJson(JSON.parse(res.stdout.trim()) as unknown);
+    } catch {
+        return null;
+    }
+}
+
+export async function fetchGrokBilling(
+    homeDir = os.homedir(),
+    env: NodeJS.ProcessEnv = process.env,
+): Promise<GrokBillingData | null> {
+    const tokens = readGrokTokenCandidates(homeDir, env);
     const weeklyReaders = [fetchGrokWeeklyCreditsJson, (candidate: GrokTokenCandidate) => fetchGrokWeeklyCredits(candidate.token)];
     for (const read of weeklyReaders) {
         for (const candidate of tokens) {
@@ -602,14 +735,17 @@ export async function fetchGrokBilling(homeDir = os.homedir()): Promise<GrokBill
     return null;
 }
 
-export async function fetchGrokStatus(binary = 'grok') {
+export async function fetchGrokStatus(binary = 'grok', env: NodeJS.ProcessEnv = process.env) {
     let authenticated = false;
     let source = 'none';
     if (probeGrokModels(binary) !== null) {
         authenticated = true;
         source = 'grok models';
     }
-    const billing = await fetchGrokBilling();
+    let billing = await fetchGrokBilling(os.homedir(), env);
+    if (!billing && !hasGrokAltAuthEnv(env)) {
+        billing = fetchGrokCliUsageFallback(binary, env);
+    }
     const hasBilling = billing != null;
     return stripUndefined({
         authenticated: authenticated || hasBilling,

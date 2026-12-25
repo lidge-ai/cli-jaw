@@ -42,8 +42,13 @@ export class PiTurnAccumulator {
     private candidate: Omit<RuntimeTurnOutcome, 'partialText'> = { status: 'done', finalText: null };
     private ended = false;
     private frameLost = false;
+    private agentError: string | null = null;
 
     constructor(private readonly settledProtocol: boolean) {}
+
+    get errorMessage(): string | null {
+        return this.agentError;
+    }
 
     private append(text: string): string {
         const previous = this.partial.length;
@@ -66,6 +71,7 @@ export class PiTurnAccumulator {
         let text = '';
         if (row['type'] === 'agent_start') {
             this.current = ''; this.runText = ''; this.completed = 0;
+            this.agentError = null;
             this.candidate = { status: 'done', finalText: null };
         } else if (row['type'] === 'message_start' && record(row['message'])['role'] === 'assistant') {
             this.current = '';
@@ -83,6 +89,18 @@ export class PiTurnAccumulator {
                 this.candidate = { status: message.status, finalText: message.finalText };
                 this.completed++;
                 this.current = '';
+            }
+        } else if (row['type'] === 'agent_error') {
+            const rawError = row['error'] ?? row['message'] ?? row['errorMessage'];
+            const nestedMessage = record(rawError)['message'];
+            const errorText = typeof rawError === 'string' && rawError.trim()
+                ? rawError.trim()
+                : (typeof nestedMessage === 'string' && nestedMessage.trim()
+                    ? nestedMessage.trim()
+                    : 'Pi agent error');
+            this.agentError = errorText;
+            if (this.candidate.status !== 'stopped') {
+                this.candidate = { status: 'error', finalText: null };
             }
         } else if (row['type'] === 'agent_end') {
             text = this.terminal(row['messages']);
@@ -130,6 +148,9 @@ export class PiTurnAccumulator {
 
     snapshot(status?: RuntimeTurnOutcome['status']): RuntimeTurnOutcome {
         if (this.frameLost && !status) return { status: 'error', finalText: null, partialText: this.partial };
+        if (this.agentError !== null && !status && this.candidate.status !== 'stopped') {
+            return { status: 'error', finalText: null, partialText: this.partial };
+        }
         return { status: status ?? this.candidate.status,
             finalText: status ? null : this.candidate.finalText, partialText: this.partial };
     }

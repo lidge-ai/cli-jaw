@@ -55,6 +55,10 @@ export class AcpCallbacks {
         const work: Work = { id: frame.id, runId: owner.binding.runId,
             cancelled: this.cancelledRunId === owner.binding.runId, selectedReplyInFlight: false };
         this.active.set(frame.id, work);
+        if (frame.method.startsWith('cursor/')) {
+            this.track(work, this.connection.reply(work.id, {}));
+            return;
+        }
         if (frame.method !== 'session/request_permission') {
             this.track(work, this.connection.refuse(work.id, -32601, 'Client method unsupported'));
             return;

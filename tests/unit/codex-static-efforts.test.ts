@@ -17,7 +17,7 @@ test('CSE-002: minimal is not offered, since no static GPT id was observed takin
 });
 
 test('CSE-003: the ladder stays in ascending order', () => {
-    assert.deepEqual(CODEX_EFFORT_CHOICES, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    assert.deepEqual(CODEX_EFFORT_CHOICES, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 });
 
 test('CSE-004: codex and codex-app both carry it', () => {

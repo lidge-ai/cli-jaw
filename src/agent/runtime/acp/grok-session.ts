@@ -39,8 +39,8 @@ export async function createGrokSession(options: GrokSessionOptions): Promise<Ac
     // Capture the requested identity before any async provider setup begins.
     const { model, effort, resumeSessionId } = options;
     validateAcpSessionOptions(options);
-    const permissions = normalizeNativePermissions(options.permissions);
-    const args = grokAcpArgs(permissions); // Policy admission must precede spawn, auth and session setup.
+    const args = grokAcpArgs(options.permissions); // Policy admission must precede spawn, auth and session setup.
+    const permissions = options.permissions === 'ask' ? 'safe' : normalizeNativePermissions(options.permissions);
     if (typeof options.binary !== 'string' || !options.binary.trim()) throw new Error('grok_acp_invalid_binary');
     for (const value of [model, effort, resumeSessionId]) {
         if (value !== undefined && value !== null && (typeof value !== 'string' || value.length > 1024
@@ -72,11 +72,14 @@ export async function createGrokSession(options: GrokSessionOptions): Promise<Ac
     try {
         if (options.signal?.aborted) { abort(); throw new Error('grok_acp_acquire_aborted'); }
         session = new AcpSession(child, { permissions, promptTimeoutMs: options.promptTimeoutMs,
+            initializeMeta: { clientType: 'extension' },
+            cancelMeta: { cancelTrigger: 'ctrl_c' },
             ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }),
             ...(options.controlTimeoutMs === undefined ? {} : { controlTimeoutMs: options.controlTimeoutMs }),
             ...(options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: options.drainTimeoutMs }),
             ...(options.ownedProcessOptions === undefined ? {} : { ownedProcessOptions: options.ownedProcessOptions }),
             ...(options.registry === undefined ? {} : { registry: options.registry }),
+            ...(options.onExtensionNotification === undefined ? {} : { onExtensionNotification: options.onExtensionNotification }),
             ...(options.failed === undefined ? {} : { failed: options.failed }) });
         await session.start({ cwd, authMethodId: init => grokAuthMethod(env, init['authMethods']),
             ...(resumeSessionId ? { resumeSessionId } : {}) });
@@ -84,7 +87,11 @@ export async function createGrokSession(options: GrokSessionOptions): Promise<Ac
         const selected = grokModelSelection(setup, model, effort);
         // Preserve the provider's current effort when only a product alias was requested.
         if (selected.meta || selected.modelId !== acpRecord(setup['models'])['currentModelId']) {
-            await session.setModel(selected.modelId, selected.meta);
+            await session.setModel(
+                selected.modelId,
+                selected.meta,
+                selected.meta ? { fallbackWithoutMetaOnRpcError: true } : undefined,
+            );
         }
         if (options.signal?.aborted || !session.idle) throw new Error('grok_acp_acquire_aborted');
         return session;

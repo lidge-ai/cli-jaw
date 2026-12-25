@@ -49,9 +49,9 @@ const ACP_AUTO = 'default';
 const SUFFIX_EFFORT: ReadonlyArray<readonly [string, string]> = [
     ['extra-high-fast', 'xhigh-fast'], ['extra-high', 'xhigh'],
     ['xhigh-fast', 'xhigh-fast'], ['xhigh', 'xhigh'],
-    ['medium-fast', 'medium-fast'], ['none-fast', 'none-fast'], ['high-fast', 'high-fast'],
-    ['low-fast', 'low-fast'], ['max-fast', 'max-fast'],
-    ['medium', 'medium'], ['none', 'none'], ['high', 'high'], ['low', 'low'], ['max', 'max'],
+    ['minimal-fast', 'minimal-fast'], ['medium-fast', 'medium-fast'], ['none-fast', 'none-fast'],
+    ['high-fast', 'high-fast'], ['low-fast', 'low-fast'], ['max-fast', 'max-fast'],
+    ['minimal', 'minimal'], ['medium', 'medium'], ['none', 'none'], ['high', 'high'], ['low', 'low'], ['max', 'max'],
     ['fast', 'medium-fast'],
 ];
 
@@ -78,7 +78,7 @@ function withoutAccountPrefix(id: string): string {
  * spelling is tried and the longest surviving product wins, so a shorter
  * relative can never be selected while a longer one exists.
  */
-function product(value: string): { base: string; effort?: string } | undefined {
+function product(value: string, advertised?: ReadonlySet<string>): { base: string; effort?: string } | undefined {
     if (PRODUCTS.has(value)) return { base: withoutAccountPrefix(value) };
     let best: { base: string; effort: string } | undefined;
     for (const [suffix, effort] of SUFFIX_EFFORT) {
@@ -86,6 +86,17 @@ function product(value: string): { base: string; effort?: string } | undefined {
         if (!value.endsWith(tail) || value.length <= tail.length) continue;
         const candidate = withoutAccountPrefix(value.slice(0, -tail.length));
         if (!PRODUCTS.has(candidate)) continue;
+        if (!best || candidate.length > best.base.length) best = { base: candidate, effort };
+    }
+    if (best || !advertised) return best;
+    // Allow peeling known effort suffixes for newly advertised live models not
+    // yet in static CURSOR_REGISTRY_MODELS, only when the resulting bare base
+    // is directly present in `advertised` and no static product matched above.
+    for (const [suffix, effort] of SUFFIX_EFFORT) {
+        const tail = `-${suffix}`;
+        if (!value.endsWith(tail) || value.length <= tail.length) continue;
+        const candidate = withoutAccountPrefix(value.slice(0, -tail.length));
+        if (!advertised.has(candidate)) continue;
         if (!best || candidate.length > best.base.length) best = { base: candidate, effort };
     }
     return best;
@@ -123,7 +134,7 @@ export function cursorAcpModel(requested: string, advertised: ReadonlyArray<stri
     const candidates: Array<string | undefined> = [];
     if (value === PRINT_AUTO) candidates.push(ACP_AUTO);
     candidates.push(vendorOrderClaude(value));
-    const named = product(value);
+    const named = product(value, available);
     if (named && named.base !== value) {
         // A peeled rung is only dropped when the settings effort already says the
         // same thing. ACP would otherwise start the model at whatever thought

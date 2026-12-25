@@ -310,3 +310,36 @@ test('orphan settled and empty invocation completion never resurrect an earlier 
     assert.deepEqual(accumulate([end([final]), { type: 'agent_start' }, end([]), settled]).outcome,
         { status: 'done', finalText: null, partialText: 'PI_ACTIVITY_DONE' });
 });
+
+test('agent_error surfaces as error outcome even without a failing assistant message_end', () => {
+    const turn = new PiTurnAccumulator(true);
+    turn.observe({ type: 'agent_start' });
+    turn.observe({ type: 'agent_error', error: 'upstream rate limit' });
+    turn.observe(end([]));
+    turn.observe(settled);
+    assert.equal(turn.errorMessage, 'upstream rate limit');
+    assert.deepEqual(turn.snapshot(), { status: 'error', finalText: null, partialText: '' });
+
+    // Even if agent_end echoes an earlier successful assistant message, agent_error still surfaces as error.
+    const echoed = accumulate([
+        { type: 'agent_start' },
+        delta('partial answer'),
+        { type: 'message_end', message: assistant('partial answer', 'stop') },
+        { type: 'agent_error', message: 'provider failure' },
+        end([assistant('partial answer', 'stop')]),
+        settled,
+    ]);
+    assert.deepEqual(echoed.outcome, { status: 'error', finalText: null, partialText: 'partial answer' });
+
+    // A subsequent retry starting with agent_start clears the earlier agent_error.
+    const retried = accumulate([
+        { type: 'agent_start' },
+        { type: 'agent_error', error: 'transient failure' },
+        { ...end([]), willRetry: true },
+        { type: 'agent_start' },
+        delta('recovered'),
+        end([assistant('recovered', 'stop')]),
+        settled,
+    ]);
+    assert.deepEqual(retried.outcome, { status: 'done', finalText: 'recovered', partialText: 'recovered' });
+});

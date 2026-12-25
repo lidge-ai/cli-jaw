@@ -34,6 +34,8 @@ const CLI_STALE_MATCHERS: MatcherMap = {
     copilot: [
         /\bsession\b.*\bnot found\b/i,
         /\bloadsession\b.*\bfailed\b/i,
+        /session event delivery failed: session not found:\s*/i,
+        /session lock unavailable during is_session_generation_current: acquisition timed out/i,
     ],
     'kiro-code': [
         /\bno saved chat sessions\b/i,

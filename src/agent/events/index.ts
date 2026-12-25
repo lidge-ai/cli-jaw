@@ -30,6 +30,18 @@ import { handleGrokEvent } from './grok.js';
 import { handleOpenCodeEvent, refreshOpenCodeTool } from './opencode.js';
 import { extractToolLabels } from './tool-labels.js';
 
+const claudeThinkingTitleByCtx = new WeakMap<SpawnContext, string>();
+
+function extractThinkingTitle(part: CliEventRecord | undefined): string {
+    if (!part) return '';
+    const candidate = typeof part['thinking_title'] === 'string'
+        ? part['thinking_title']
+        : typeof part.title === 'string'
+            ? part.title
+            : '';
+    return candidate.trim();
+}
+
 export function extractSessionId(cli: string, event: CliEventRecord): string | null {
     switch (cli) {
         case 'claude': return event.type === 'system' ? event.session_id ?? null : null;
@@ -154,11 +166,28 @@ export function extractFromEvent(cli: string, event: CliEventRecord, ctx: SpawnC
             }
         }
 
-        // Buffer thinking deltas
+        // Buffer thinking deltas (including title-only highlights from Claude Code 2.1.355+)
         if (inner?.type === 'content_block_delta' && inner.delta?.type === 'thinking_delta') {
-            if (inner.delta.thinking) ctx.printActivity?.reasoning(inner.delta.thinking, 'append');
-            if (!ctx.claudeThinkingBuf) ctx.claudeThinkingBuf = '';
-            ctx.claudeThinkingBuf += inner.delta.thinking || '';
+            const deltaThinking = typeof inner.delta.thinking === 'string' ? inner.delta.thinking : '';
+            const title = extractThinkingTitle(inner.delta);
+            const existing = ctx.claudeThinkingBuf || '';
+            const prevTitle = claudeThinkingTitleByCtx.get(ctx);
+            let piece = '';
+            if (title && prevTitle !== title) {
+                claudeThinkingTitleByCtx.set(ctx, title);
+                if (deltaThinking) {
+                    const body = deltaThinking.trimStart().startsWith(title) ? deltaThinking : `${title}\n\n${deltaThinking}`;
+                    piece = existing ? `\n\n${body}` : body;
+                } else {
+                    piece = existing ? `\n\n${title}` : title;
+                }
+            } else if (deltaThinking) {
+                piece = prevTitle && existing === prevTitle ? `\n\n${deltaThinking}` : deltaThinking;
+            }
+            if (piece) {
+                ctx.printActivity?.reasoning(piece, 'append');
+                ctx.claudeThinkingBuf = existing + piece;
+            }
             ctx.claudeThinkingHadDelta = true;
             return;
         }
@@ -189,10 +218,39 @@ export function extractFromEvent(cli: string, event: CliEventRecord, ctx: SpawnC
         }
 
         // [encrypted-thinking] Mark thinking block open so we can detect empty/encrypted case on stop.
-        if (inner?.type === 'content_block_start' && inner.content_block?.type === 'thinking') {
+        // Also seed any initial thinking text or title (Claude Code 2.1.355+ highlights) carried on start.
+        const isThinkingBlockStart = inner?.type === 'content_block_start' && inner.content_block?.type === 'thinking';
+        if (isThinkingBlockStart) {
+            if (ctx.claudeThinkingBuf) {
+                const merged = ctx.claudeThinkingBuf.trim();
+                if (merged) {
+                    const tool = {
+                        icon: '💭',
+                        label: buildPreview(merged, 80) || 'thinking...',
+                        toolType: 'thinking' as const,
+                        detail: merged,
+                    };
+                    ctx.toolLog.push(tool);
+                    syncLiveTools(ctx);
+                    emitAgentTool(ctx, agentLabel, tool, empTag);
+                }
+                ctx.claudeThinkingBuf = '';
+            }
+            claudeThinkingTitleByCtx.delete(ctx);
             ctx.claudeThinkingBlockOpen = true;
             ctx.claudeThinkingHadDelta = false;
             ctx.claudeSignatureLen = 0;
+            const initialThinking = typeof inner.content_block?.thinking === 'string' ? inner.content_block.thinking : '';
+            const title = extractThinkingTitle(inner.content_block);
+            if (title) claudeThinkingTitleByCtx.set(ctx, title);
+            const seed = initialThinking.trim()
+                ? (title && !initialThinking.trimStart().startsWith(title) ? `${title}\n\n${initialThinking}` : initialThinking)
+                : title;
+            if (seed) {
+                ctx.printActivity?.reasoning(seed, 'append');
+                ctx.claudeThinkingBuf = seed;
+                ctx.claudeThinkingHadDelta = true;
+            }
         }
 
         // Buffer tool input JSON deltas
@@ -255,6 +313,7 @@ export function extractFromEvent(cli: string, event: CliEventRecord, ctx: SpawnC
                 ctx.claudeThinkingHadDelta = false;
                 ctx.claudeSignatureLen = 0;
             }
+            claudeThinkingTitleByCtx.delete(ctx);
             // Flush tool input → update existing tool label with detail
             if (ctx.claudeInputJsonBuf) {
                 try {
@@ -293,8 +352,8 @@ export function extractFromEvent(cli: string, event: CliEventRecord, ctx: SpawnC
             }
         }
 
-        // Non-block-stop but non-delta → flush thinking
-        if (inner?.type !== 'content_block_stop' && ctx.claudeThinkingBuf) {
+        // Non-block-stop (and not starting a thinking block) and non-delta → flush thinking
+        if (inner?.type !== 'content_block_stop' && !isThinkingBlockStart && ctx.claudeThinkingBuf) {
             const merged = ctx.claudeThinkingBuf.trim();
             if (merged) {
                 const tool = {
@@ -308,6 +367,7 @@ export function extractFromEvent(cli: string, event: CliEventRecord, ctx: SpawnC
                 emitAgentTool(ctx, agentLabel, tool, empTag);
             }
             ctx.claudeThinkingBuf = '';
+            claudeThinkingTitleByCtx.delete(ctx);
         }
     }
 

@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { resolveWindowsLaunchSpec, launchArgv, type ResolveDeps } from '../../../core/windows-launch-spec.js';
 import { detectCliBinary } from '../../../core/cli-detect.js';
+import { isUnifiedGrokBinaryPath } from '../../../core/cli-detection.js';
 import { mergeEnvWindowsSafe } from '../../spawn-env.js';
 import { ownProcess } from '../../spawn/process-kill.js';
 import { normalizeNativePermissions } from './permissions.js';
@@ -40,6 +41,7 @@ export async function createCursorSession(options: CursorSessionOptions): Promis
     validateAcpSessionOptions(options);
     const permissions = normalizeNativePermissions(options.permissions);
     if (!options.binary || typeof options.binary !== 'string') throw new Error('cursor_acp_invalid_binary');
+    if (isUnifiedGrokBinaryPath(options.binary)) throw new Error('cursor_acp_grok_binary');
     for (const value of [options.model, options.effort, options.resumeSessionId]) {
         if (value !== undefined && value !== null && (typeof value !== 'string' || value.length > 1024)) throw new Error('cursor_acp_invalid_option');
     }
@@ -49,14 +51,15 @@ export async function createCursorSession(options: CursorSessionOptions): Promis
         cwd = realpathSync(options.cwd);
         if (!statSync(cwd).isDirectory()) throw new Error('not_directory');
     } catch { throw new Error('cursor_acp_invalid_cwd'); }
+    const acpArgs = ['--disable-auto-update', 'acp'];
     const windows = (options.platform ?? process.platform) === 'win32';
-    const launch = windows ? resolveWindowsLaunchSpec(options.binary, ['acp'], options.launchDeps ?? {
+    const launch = windows ? resolveWindowsLaunchSpec(options.binary, acpArgs, options.launchDeps ?? {
         which: name => detectCliBinary(name).path || null,
     }) : null;
     if (windows && !launch) throw new Error('cursor_acp_launch_unsupported');
     if (options.signal?.aborted) throw new Error('cursor_acp_acquire_aborted');
     const child: ChildProcessWithoutNullStreams = (options.spawnImpl ?? spawn)(launch?.command ?? options.binary,
-        launch ? launchArgv(launch) : ['acp'], { cwd, env: launch ? mergeEnvWindowsSafe(options.env, launch.envDelta) : options.env,
+        launch ? launchArgv(launch) : acpArgs, { cwd, env: launch ? mergeEnvWindowsSafe(options.env, launch.envDelta) : options.env,
             stdio: 'pipe', shell: false, windowsHide: true });
     const owned = ownProcess(child, options.ownedProcessOptions);
     let session: AcpSession | undefined;
@@ -76,8 +79,23 @@ export async function createCursorSession(options: CursorSessionOptions): Promis
             ...(options.failed === undefined ? {} : { failed: options.failed }),
             clientMetadata: { parameterizedModelPicker: true } });
         if (options.signal?.aborted) { abort(); throw new Error('cursor_acp_acquire_aborted'); }
-        await session.start({ cwd, authMethodId: 'cursor_login',
-            ...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}) });
+        await session.start({
+            cwd,
+            authMethodId: (init) => {
+                const rawInfo = init['agentInfo'];
+                if (rawInfo && typeof rawInfo === 'object' && !Array.isArray(rawInfo)) {
+                    const info = rawInfo as Record<string, unknown>;
+                    for (const field of ['name', 'title', 'version'] as const) {
+                        const value = info[field];
+                        if (typeof value === 'string' && value.toLowerCase().includes('grok')) {
+                            throw new Error('cursor_acp_grok_agent');
+                        }
+                    }
+                }
+                return 'cursor_login';
+            },
+            ...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}),
+        });
         // Print and ACP spell Cursor models differently, so a configuration that
         // predates the transport switch needs translating before it is compared
         // against the advertised set (#657). Exact matches never reach the hook.

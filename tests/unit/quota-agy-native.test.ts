@@ -12,10 +12,16 @@ import { promisify } from 'node:util';
 let processOutput = '';
 let listenerOutput = '';
 let commandFailure = false;
+let agyCliHandler: ((args: string[]) => Promise<{ stdout: string; stderr: string }> | { stdout: string; stderr: string }) | null = null;
 const commands: Array<{ binary: string; args: string[]; options: Record<string, unknown> }> = [];
+const isAgyBinary = (binary: string) => path.basename(binary).replace(/\.exe$/i, '').toLowerCase() === 'agy';
 const fakeExec = Object.assign(() => { throw new Error('Unexpected callback invocation'); }, {
     [promisify.custom]: async (binary: string, args: string[], options: Record<string, unknown>) => {
         commands.push({ binary, args, options });
+        if (isAgyBinary(binary)) {
+            if (agyCliHandler) return await agyCliHandler(args);
+            throw Object.assign(new Error('agy cli unavailable in legacy fixture'), { stdout: '', stderr: '' });
+        }
         if (commandFailure) throw new Error('fixture process error');
         if (binary === 'ps' || binary === 'powershell') return { stdout: processOutput, stderr: '' };
         if (['lsof', 'ss', 'netstat'].includes(binary)) return { stdout: listenerOutput, stderr: '' };
@@ -23,7 +29,7 @@ const fakeExec = Object.assign(() => { throw new Error('Unexpected callback invo
     },
 });
 mock.module('node:child_process', { namedExports: { execFile: fakeExec } });
-const { fetchAgyUsage, collapseAgyQuotaWindows, normalizeAntigravityUsageSnapshot } = await import('../../src/routes/quota-agy-reverse.js');
+const { fetchAgyUsage, readAgyCliUsage, parseAgyCliUsage, collapseAgyQuotaWindows, normalizeAntigravityUsageSnapshot } = await import('../../src/routes/quota-agy-reverse.js');
 const { readAgyGoogleContext } = await import('../../src/routes/quota-agy-auth.js');
 const { readAgyLocalSnapshot } = await import('../../src/routes/quota-agy-local.js');
 
@@ -62,7 +68,7 @@ function setup(t: TestContext, platform = 'darwin') {
     process.env.APPDATA = path.join(home, 'Roaming'); process.env.XDG_CONFIG_HOME = path.join(home, 'Xdg');
     t.mock.method(os, 'homedir', () => home);
     t.mock.method(Date, 'now', () => 1788825600000);
-    processOutput = ''; listenerOutput = ''; commandFailure = false; commands.length = 0;
+    processOutput = ''; listenerOutput = ''; commandFailure = false; agyCliHandler = null; commands.length = 0;
     const root = platform === 'darwin' ? path.join(home, 'Library', 'Application Support', 'antigravity-usage')
         : path.join(home, platform === 'win32' ? 'Roaming' : 'Xdg', 'antigravity-usage');
     fs.mkdirSync(path.join(root, 'accounts', identity), { recursive: true });
@@ -80,7 +86,7 @@ function setup(t: TestContext, platform = 'darwin') {
         Object.defineProperty(process, 'platform', descriptor);
         if (priorAppData === undefined) delete process.env.APPDATA; else process.env.APPDATA = priorAppData;
         if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = priorXdg;
-        assert.ok(commands.every(call => ['ps', 'powershell', 'lsof', 'ss', 'netstat'].includes(call.binary)));
+        assert.ok(commands.every(call => ['ps', 'powershell', 'lsof', 'ss', 'netstat'].includes(call.binary) || isAgyBinary(call.binary)));
         assert.ok(calls.every(call => [summaryUrl, modelsUrl, projectUrl].includes(call.url)), 'no Location/token/inference endpoint');
         fs.rmSync(home, { recursive: true, force: true });
     });
@@ -248,7 +254,7 @@ test('local IDE fallback works without a stored token and preserves exact Connec
     assert.deepEqual(windows(result).map(w => w.percent), [40, 100]);
     assert.equal(f.calls.length, 0);
     assert.deepEqual(local.requests.map(req => req.body), [{ wrapper_data: {} }, { metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' } }]);
-    assert.ok(commands.every(call => call.options.timeout === 5000 && call.options.maxBuffer === 524288));
+    assert.ok(commands.filter(call => !isAgyBinary(call.binary)).every(call => call.options.timeout === 5000 && call.options.maxBuffer === 524288));
     assert.ok(local.requests.every(req => req.options.port === 43123));
 });
 
@@ -435,5 +441,87 @@ test('local GetUserStatus redirect is terminal after successful probe', async t 
     assert.equal(result.reason, 'agy_local_redirect_rejected');
     assert.equal(local.requests.length, 2);
     assert.ok(local.requests.every(req => req.secure));
+    assert.equal(f.calls.length, 0);
+});
+
+const recordedCliUsage = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+        name: 'usage',
+        data: {
+            groups: [
+                {
+                    name: 'Gemini Models',
+                    buckets: [
+                        { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.62, reset_time: '2026-12-04T04:22:19Z' },
+                        { id: 'gemini-5h', window: '5h', remaining_fraction: 0.86, reset_time: '2026-12-01T06:48:28Z' },
+                    ],
+                },
+                {
+                    name: 'Claude and GPT models',
+                    buckets: [
+                        { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.36, reset_time: '2026-12-07T02:05:00Z' },
+                        { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+                    ],
+                },
+            ],
+        },
+    },
+};
+
+test('readAgyCliUsage parses agy usage --json, ignores epoch resets, and falls back to -p /usage', async t => {
+    setup(t);
+    agyCliHandler = (args) => {
+        if (args[0] === 'usage') return { stdout: JSON.stringify(recordedCliUsage), stderr: '' };
+        throw new Error('unexpected fallback');
+    };
+    const primary = await readAgyCliUsage({ binary: 'agy' });
+    assert.ok(primary);
+    assert.equal(primary.quotaSource, 'agy:cli-usage');
+    assert.equal(primary.authenticated, true);
+    assert.deepEqual(windows(primary).map(w => [w.label, Math.round(w.percent), w.resetsAt]), [
+        ['Gem', 14, '2026-12-01T06:48:28.000Z'],
+        ['Gem (Weekly)', 38, '2026-12-04T04:22:19.000Z'],
+        ['Cla', 0, null],
+        ['Cla (Weekly)', 64, '2026-12-07T02:05:00.000Z'],
+    ]);
+
+    const seenArgs: string[][] = [];
+    agyCliHandler = (args) => {
+        seenArgs.push(args);
+        if (args[0] === 'usage') {
+            throw Object.assign(new Error('exit 2'), { stdout: '', stderr: 'Error: unknown command "usage" for "agy"' });
+        }
+        return { stdout: JSON.stringify(recordedCliUsage), stderr: '' };
+    };
+    const legacy = await readAgyCliUsage({ binary: 'agy' });
+    assert.ok(legacy);
+    assert.deepEqual(seenArgs, [
+        ['usage', '--json'],
+        ['-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'],
+    ]);
+
+    assert.equal(parseAgyCliUsage({ ...recordedCliUsage, status: 'ERROR' }), null);
+    assert.equal(parseAgyCliUsage({ ...recordedCliUsage, num_turns: 1 }), null);
+    assert.equal(parseAgyCliUsage({ ...recordedCliUsage, command: { name: 'credits', data: recordedCliUsage.command.data } }), null);
+});
+
+test('fetchAgyUsage prefers readAgyCliUsage before legacy Google/local fallbacks', async t => {
+    const f = setup(t);
+    const binDir = path.join(f.home, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const fakeBin = path.join(binDir, 'agy');
+    fs.writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 });
+    const priorPath = process.env['PATH'];
+    process.env['PATH'] = `${binDir}${path.delimiter}${priorPath ?? ''}`;
+    t.after(() => {
+        if (priorPath === undefined) delete process.env['PATH'];
+        else process.env['PATH'] = priorPath;
+    });
+    agyCliHandler = () => ({ stdout: JSON.stringify(recordedCliUsage), stderr: '' });
+    const result = await fetchAgyUsage();
+    assert.equal(result.quotaSource, 'agy:cli-usage');
     assert.equal(f.calls.length, 0);
 });

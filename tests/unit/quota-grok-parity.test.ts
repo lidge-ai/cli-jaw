@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
-import { fetchGrokBilling, parseGrokCreditsResponse } from '../../src/routes/quota.ts';
+import {
+    fetchGrokBilling,
+    hasGrokAltAuthEnv,
+    parseGrokCliUsageJson,
+    parseGrokCreditsResponse,
+} from '../../src/routes/quota.ts';
 
 const billingUrl = 'https://cli-chat-proxy.grok.com/v1/billing';
 const weekly = (percent?: unknown, end: unknown = '2026-10-01T00:00:00Z') => ({
@@ -13,18 +18,24 @@ const weekly = (percent?: unknown, end: unknown = '2026-10-01T00:00:00Z') => ({
 const monthly = { config: { monthlyLimit: { val: '10000' }, used: { val: '2500' },
     billingPeriodEnd: '2026-10-01T00:00:00Z' } };
 
-test('Grok JSON weekly schema, numeric values and optional reset', () => {
+test('Grok JSON weekly and monthly schema, numeric values and optional reset', () => {
     assert.equal(parseGrokCreditsResponse(weekly(57.4))?.percent, 57.4);
     assert.equal(parseGrokCreditsResponse(weekly())?.percent, 0);
     assert.equal(parseGrokCreditsResponse(weekly('12.5'))?.percent, 12.5);
     assert.equal(parseGrokCreditsResponse(weekly(150))?.percent, 100);
     assert.equal(parseGrokCreditsResponse(weekly(-1))?.percent, 0);
-    assert.deepEqual(parseGrokCreditsResponse(weekly(42, 1e20)), { percent: 42 });
+    assert.deepEqual(parseGrokCreditsResponse(weekly(42, 1e20)), { percent: 42, periodLabel: 'weekly' });
+    assert.deepEqual(parseGrokCreditsResponse({
+        config: {
+            creditUsagePercent: 18.5,
+            currentPeriod: { type: 'USAGE_PERIOD_TYPE_MONTHLY', end: '2026-11-01T00:00:00Z' },
+        },
+    }), { percent: 18.5, periodEnd: '2026-11-01T00:00:00.000Z', periodLabel: 'monthly' });
     for (const value of [null, false, '', 'invalid', {}, []]) {
         assert.equal(parseGrokCreditsResponse(weekly(value)), null);
     }
     for (const value of [null, [], {}, { config: {} }, {
-        config: { creditUsagePercent: 12, currentPeriod: { type: 'USAGE_PERIOD_TYPE_MONTHLY' } },
+        config: { creditUsagePercent: 12, currentPeriod: { type: 'USAGE_PERIOD_TYPE_UNKNOWN' } },
     }]) assert.equal(parseGrokCreditsResponse(value), null);
 });
 
@@ -220,8 +231,61 @@ test('Grok real coordinator uses native identity and isolated fallback', async (
             }
             assert.equal(calls.length, 0);
         });
+        await t.test('XAI_API_KEY, alt-auth env vars, and auth_mode=api_key skip direct billing with zero requests', async () => {
+            writeAuth({ 'https://auth.x.ai::fixture': native('fixture-token', 'fixture-user') });
+            install(() => { throw new Error('must not hit billing when gated'); });
+            for (const key of [
+                'XAI_API_KEY',
+                'GROK_API_KEY',
+                'GROK_BASE_URL',
+                'GROK_API_BASE_URL',
+                'GROK_ENDPOINT',
+                'GROK_AUTH_TOKEN',
+                'GROK_OIDC_ISSUER',
+                'GROK_CLI_CHAT_PROXY_BASE_URL',
+            ]) {
+                assert.equal(hasGrokAltAuthEnv({ [key]: 'val' }), true, key);
+                assert.equal(await fetchGrokBilling(home, { [key]: 'val' }), null, key);
+            }
+            assert.equal(hasGrokAltAuthEnv({}), false);
+
+            // auth_mode === 'api_key' in auth.json is skipped cleanly.
+            writeAuth({
+                'https://auth.x.ai::fixture': { key: 'xai-secret', auth_mode: 'api_key', user_id: 'u1' },
+            });
+            assert.equal(await fetchGrokBilling(home, {}), null);
+            assert.equal(calls.length, 0);
+        });
     } finally {
         globalThis.fetch = originalFetch;
         fs.rmSync(home, { recursive: true, force: true });
     }
+});
+
+test('parseGrokCliUsageJson handles grok usage --json fallback payloads', () => {
+    const creditsPayload = parseGrokCliUsageJson({
+        config: {
+            creditUsagePercent: 44,
+            currentPeriod: { type: 'USAGE_PERIOD_TYPE_MONTHLY', end: '2026-12-01T00:00:00Z' },
+        },
+    });
+    assert.equal(creditsPayload?.source, 'grok:cli-usage-json');
+    assert.equal(creditsPayload?.percent, 44);
+    assert.equal(creditsPayload?.periodLabel, 'monthly');
+    assert.equal(creditsPayload?.periodEnd, '2026-12-01T00:00:00.000Z');
+
+    const flatPayload = parseGrokCliUsageJson({
+        used: 30,
+        limit: 120,
+        period: 'weekly',
+        resetsAt: '2026-12-07T00:00:00Z',
+        tier: 'SuperGrok Heavy',
+    });
+    assert.equal(flatPayload?.source, 'grok:cli-usage-json');
+    assert.equal(flatPayload?.percent, 25);
+    assert.equal(flatPayload?.periodLabel, 'weekly');
+    assert.equal(flatPayload?.tier, 'SuperGrok Heavy');
+
+    assert.equal(parseGrokCliUsageJson(null), null);
+    assert.equal(parseGrokCliUsageJson({}), null);
 });

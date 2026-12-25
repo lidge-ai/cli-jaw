@@ -135,7 +135,7 @@ test('catalog is exhaustive, detached from native factories, and honest about re
     const catalogs = Object.values(providers).map(provider => provider.describe());
     assert.deepEqual(lookedUp, ['codex', 'claude', 'cursor-agent', 'grok']);
     assert.deepEqual(catalogs.map(c => c.capabilities.permissionModes), [
-        ['ask', 'auto', 'read-only'], ['ask', 'accept-edits', 'plan', 'auto-review', 'dont-ask', 'auto'], ['ask', 'auto'], ['auto'],
+        ['ask', 'auto', 'read-only'], ['ask', 'accept-edits', 'plan', 'auto-review', 'dont-ask', 'auto'], ['ask', 'auto'], ['ask', 'auto'],
     ]);
     assert.ok(catalogs.every(c => c.available && c.modelSource === 'registry'));
     // Only Claude switches model, effort and thinking on the resident process.
@@ -946,7 +946,7 @@ test('unsupported provider policies fail before any native constructor', async (
     for (const provider of ['claude', 'cursor', 'grok'] as const) {
         await assert.rejects(providers[provider].open(owner({ permissionMode: 'read-only' }).options), /policy_unsupported/);
     }
-    await assert.rejects(providers.grok.open(owner({ permissionMode: 'ask' }).options), /policy_unsupported/);
+    await assert.rejects(providers.grok.open(owner({ permissionMode: 'plan' }).options), /policy_unsupported/);
 });
 
 test('all four reject aborted startup and public audience before native construction', async () => {

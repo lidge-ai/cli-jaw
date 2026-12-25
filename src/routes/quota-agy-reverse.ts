@@ -1,5 +1,10 @@
 // Reverse-engineered Antigravity / AGY quota reader.
 
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { resolveWindowsLaunchSpec, launchArgv } from '../core/windows-launch-spec.js';
 import { stripUndefined } from '../core/strip-undefined.js';
 import { asQuotaRecord, quotaNumber, quotaPercent, quotaResetIso, readQuotaJson } from './quota-wire.js';
 import { readAgyGoogleContext, loadAgyProject, agyQuotaUserAgent } from './quota-agy-auth.js';
@@ -7,9 +12,23 @@ import type { AgyGoogleContextResult } from './quota-agy-auth.js';
 import { readAgyLocalSnapshot } from './quota-agy-local.js';
 import type { AntigravityModelQuota, AntigravityQuotaSnapshot } from './quota-agy-local.js';
 
+const execFileAsync = promisify(execFile);
+const AGY_CLI_USAGE_TIMEOUT_MS = 10_000;
+const AGY_CLI_LEGACY_USAGE_TIMEOUT_MS = 28_000;
+const AGY_CLI_USAGE_MAX_BUFFER = 512 * 1024;
+const AGY_CLI_LEGACY_USAGE_ARGS = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'] as const;
+
 type QuotaRecord = Record<string, unknown>;
-type NativeWindow = { label: string; percent: number; resetsAt: string | null };
+type NativeWindow = { id?: string; label: string; percent: number; resetsAt: string | null };
 type NativeResult = { windows: NativeWindow[]; source: string } | { failure: 'auth' | 'redirect' | 'unavailable' };
+
+export interface AgyCliUsageOptions {
+    binary?: string;
+    timeoutMs?: number;
+    legacyTimeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+}
 
 function usedPercentFromRemaining(remaining?: number, exhausted?: boolean): number {
     if (exhausted) return 100;
@@ -202,6 +221,196 @@ async function fetchAgyNativeQuota(context: Extract<AgyGoogleContextResult, { ki
         ? googleQuotaRequest('fetchAvailableModels', context.accessToken, projectId) : summary;
 }
 
+function looksLikeUnsupportedAgyUsageSubcommand(stdout: string, stderr: string): boolean {
+    const combined = `${stderr}\n${stdout}`.toLowerCase();
+    return combined.includes('unexpected argument')
+        || combined.includes('unknown command')
+        || combined.includes('unrecognized subcommand')
+        || combined.includes('unknown flag')
+        || combined.includes('flag provided but not defined');
+}
+
+/**
+ * Parse JSON output from `agy usage --json` or legacy `agy -p /usage --output-format json`.
+ * Rejects answers that are not `status === 'SUCCESS'`, ran a model turn (`num_turns !== 0`),
+ * came from another command, or contain no usable quota buckets.
+ */
+export function parseAgyCliUsage(raw: unknown): QuotaRecord | null {
+    const root = asQuotaRecord(raw);
+    if (!root) return null;
+    if (text(root['status']).trim() !== 'SUCCESS') return null;
+    const numTurns = root['num_turns'];
+    if (numTurns !== undefined && numTurns !== 0) return null;
+    const command = asQuotaRecord(root['command']);
+    if (!command) return null;
+    const commandName = text(command['name']).trim();
+    if (commandName && commandName !== 'usage') return null;
+    const data = asQuotaRecord(command['data']);
+    const groups = data?.['groups'];
+    if (!Array.isArray(groups)) return null;
+
+    const byId = new Map<string, NativeWindow>();
+    const order = ['Gem', 'Gem (Weekly)', 'Cla', 'Cla (Weekly)'];
+
+    for (const rawGroup of groups) {
+        const group = asQuotaRecord(rawGroup);
+        if (!group || !Array.isArray(group['buckets'])) continue;
+        const groupName = text(group['name']).trim() || text(group['displayName']).trim();
+        const groupDesc = text(group['description']).trim();
+        const haystack = `${groupName} ${groupDesc}`.toLowerCase();
+        const family = haystack.includes('gemini') ? 'Gem' : /claude|3p|gpt/.test(haystack) ? 'Cla' : null;
+        for (const rawBucket of group['buckets']) {
+            const bucket = asQuotaRecord(rawBucket);
+            if (!bucket) continue;
+            const id = text(bucket['id']).trim();
+            if (!id) continue;
+            const remaining = quotaNumber(bucket['remaining_fraction']);
+            if (remaining === undefined) continue;
+            const clamped = Math.max(0, Math.min(1, remaining));
+            const percent = quotaPercent((1 - clamped) * 100);
+            if (percent === undefined) continue;
+            const win = text(bucket['window']).trim().toLowerCase();
+            const weekly = win === 'weekly' || win.includes('week');
+            const fiveHour = win === '5h' || /five/.test(win);
+            const bucketName = text(bucket['name']).trim();
+            const label = family
+                ? (fiveHour ? family : weekly ? `${family} (Weekly)` : `${family} · ${bucketName || id}`)
+                : (groupName || 'Antigravity') + (weekly ? ' (Weekly)' : fiveHour ? '' : bucketName ? ` · ${bucketName}` : '');
+            const resetRaw = text(bucket['reset_time']).trim();
+            // Untouched windows report epoch (1970-01-01T00:00:00Z); quotaResetIso rejects <= 0.
+            const resetsAt = resetRaw ? quotaResetIso(resetRaw) : null;
+            byId.set(id, { id, label, percent, resetsAt });
+        }
+    }
+
+    const windows = [...byId.values()].sort((a, b) => {
+        const ai = order.indexOf(a.label);
+        const bi = order.indexOf(b.label);
+        if (ai >= 0 && bi >= 0) return ai - bi;
+        if (ai >= 0) return -1;
+        if (bi >= 0) return 1;
+        return a.label.localeCompare(b.label);
+    });
+    if (windows.length === 0) return null;
+
+    return {
+        authenticated: true,
+        quotaCapable: true,
+        quotaSource: 'agy:cli-usage',
+        displayTier: 'Antigravity',
+        account: { type: 'antigravity.google' },
+        windows,
+    };
+}
+
+function findExecutableOnPath(
+    name: string,
+    env: NodeJS.ProcessEnv,
+    platform: NodeJS.Platform,
+): string | null {
+    const pathValue = env['PATH'] || env['Path'] || '';
+    if (!pathValue) return null;
+    const sep = platform === 'win32' ? ';' : ':';
+    const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+    for (const rawDir of pathValue.split(sep)) {
+        const dir = rawDir.trim();
+        if (!dir) continue;
+        for (const ext of exts) {
+            const candidate = path.join(dir, `${name}${ext}`);
+            try {
+                const stat = fs.statSync(candidate);
+                if (!stat.isFile()) continue;
+                if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+                return candidate;
+            } catch {
+                // continue searching PATH
+            }
+        }
+    }
+    return null;
+}
+
+async function runAgyUsageExec(
+    binary: string,
+    args: readonly string[],
+    timeout: number,
+    env: NodeJS.ProcessEnv,
+    platform: NodeJS.Platform,
+): Promise<{ ok: true; stdout: string } | { ok: false; stdout: string; stderr: string }> {
+    let file = binary;
+    let argv: string[] = [...args];
+    let execEnv = env;
+    if (platform === 'win32') {
+        const spec = resolveWindowsLaunchSpec(binary, argv, {
+            which: (name) => findExecutableOnPath(name, env, platform),
+        });
+        if (spec) {
+            file = spec.command;
+            argv = launchArgv(spec);
+            if (Object.keys(spec.envDelta).length > 0) {
+                execEnv = { ...execEnv, ...spec.envDelta };
+            }
+        }
+    }
+    try {
+        const result = await execFileAsync(file, argv, {
+            encoding: 'utf8',
+            timeout,
+            maxBuffer: AGY_CLI_USAGE_MAX_BUFFER,
+            env: execEnv,
+        });
+        return { ok: true, stdout: typeof result.stdout === 'string' ? result.stdout : '' };
+    } catch (error) {
+        const record = asQuotaRecord(error);
+        const stdout = typeof record?.['stdout'] === 'string' ? record['stdout'] : '';
+        const stderr = typeof record?.['stderr'] === 'string' ? record['stderr'] : '';
+        return { ok: false, stdout, stderr };
+    }
+}
+
+/**
+ * Read Antigravity quota through the unmodified `agy` CLI (`agy usage --json`,
+ * falling back to `agy -p /usage --output-format json --print-timeout 25s` when
+ * the `usage` subcommand is unsupported). Returns null on any failure or
+ * unrecognized payload.
+ */
+export async function readAgyCliUsage(options: AgyCliUsageOptions = {}): Promise<QuotaRecord | null> {
+    const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), NO_COLOR: '1' };
+    const platform = options.platform ?? process.platform;
+    const binary = options.binary ?? findExecutableOnPath('agy', env, platform);
+    if (!binary) return null;
+    const primary = await runAgyUsageExec(
+        binary,
+        ['usage', '--json'],
+        options.timeoutMs ?? AGY_CLI_USAGE_TIMEOUT_MS,
+        env,
+        platform,
+    );
+    if (primary.ok) {
+        try {
+            return parseAgyCliUsage(JSON.parse(primary.stdout) as unknown);
+        } catch {
+            return null;
+        }
+    }
+    if (!looksLikeUnsupportedAgyUsageSubcommand(primary.stdout, primary.stderr)) {
+        return null;
+    }
+    const legacy = await runAgyUsageExec(
+        binary,
+        AGY_CLI_LEGACY_USAGE_ARGS,
+        options.legacyTimeoutMs ?? AGY_CLI_LEGACY_USAGE_TIMEOUT_MS,
+        env,
+        platform,
+    );
+    if (!legacy.ok) return null;
+    try {
+        return parseAgyCliUsage(JSON.parse(legacy.stdout) as unknown);
+    } catch {
+        return null;
+    }
+}
+
 function statusOnly(reason: string, authenticated?: boolean): QuotaRecord {
     return { quotaCapable: false, quotaSource: 'agy:native', displayTier: 'Antigravity',
         account: { type: 'antigravity.google' }, windows: [], reason,
@@ -210,6 +419,8 @@ function statusOnly(reason: string, authenticated?: boolean): QuotaRecord {
 
 export async function fetchAgyUsage(): Promise<QuotaRecord> {
     const selected = readAgyGoogleContext();
+    const cliUsage = await readAgyCliUsage();
+    if (cliUsage) return cliUsage;
     const local = await readAgyLocalSnapshot();
     // A local redirect must not turn into another endpoint/account fallback.
     if (local.kind === 'unavailable' && local.reason === 'agy_local_redirect_rejected') return statusOnly(local.reason);

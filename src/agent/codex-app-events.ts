@@ -31,6 +31,51 @@ export interface CodexAppEventResult {
     contextUsage?: CodexAppContextUsage | undefined;
     flushThinking?: boolean | undefined;
     turnStatus?: string | undefined;
+    /** Known CodexErrorInfo code from `error` notifications (unknown codes are dropped). */
+    errorCode?: string | undefined;
+    /** True only for `usageLimitExceeded` (plan allowance spent; never rate limits / HTTP 429). */
+    isUsageLimit?: boolean | undefined;
+}
+
+const KNOWN_CODEX_ERROR_CODES = new Set([
+    'contextWindowExceeded',
+    'sessionBudgetExceeded',
+    'usageLimitExceeded',
+    'rateLimitExceeded',
+    'flexUnavailable',
+    'serverOverloaded',
+    'cyberPolicy',
+    'misalignmentPolicyViolation',
+    'tooManyDenials',
+    'internalServerError',
+    'unauthorized',
+    'badRequest',
+    'threadRollbackFailed',
+    'sandboxError',
+    'other',
+    'httpConnectionFailed',
+    'responseStreamConnectionFailed',
+    'responseStreamDisconnected',
+    'responseTooManyFailedAttempts',
+    'activeTurnNotSteerable',
+    'apiKeySpendLimitExceeded',
+    'projectSpendLimitExceeded',
+    'organizationSpendLimitExceeded',
+    'gatewaySpendLimitExceeded',
+    'modelNotFound',
+    'policyCapacityUnavailable',
+    'bioPolicy',
+    'inferenceHookDenied',
+]);
+
+export function extractCodexErrorCode(info: unknown): string | undefined {
+    let code: string | undefined;
+    if (typeof info === 'string') {
+        code = info;
+    } else if (info && typeof info === 'object' && !Array.isArray(info)) {
+        code = Object.keys(info as EvRec)[0];
+    }
+    return code && KNOWN_CODEX_ERROR_CODES.has(code) ? code : undefined;
 }
 
 export interface CodexAppContextUsage {
@@ -286,6 +331,22 @@ function handleItemStarted(params: EvRec): CodexAppEventResult | null {
                 },
             };
         }
+        case 'imageGeneration': {
+            const prompt = fs(item, 'revisedPrompt').trim();
+            const label = prompt
+                ? `generate image: ${prompt.length > 80 ? prompt.slice(0, 79) + '…' : prompt}`
+                : 'generate image';
+            return {
+                tool: {
+                    icon: '🖼️',
+                    label,
+                    toolType: 'tool' as const,
+                    detail: prompt || 'imageGeneration',
+                    stepRef: `codex-app:item:${id}`,
+                    status: 'running',
+                },
+            };
+        }
         case 'reasoning': {
             const initialReasoning = extractReasoningText(item);
             if (!initialReasoning) return null;
@@ -492,6 +553,36 @@ function handleItemCompleted(params: EvRec, ctx: SpawnContext): CodexAppEventRes
         return { flushThinking: true };
     }
 
+    if (type === 'imageGeneration') {
+        const itemStatus = f(item, 'status');
+        const statusStr = typeof itemStatus === 'string'
+            ? itemStatus
+            : typeof (itemStatus as EvRec | undefined)?.['type'] === 'string'
+                ? String((itemStatus as EvRec)['type'])
+                : '';
+        const cancelled = statusStr === 'cancelled';
+        const failed = statusStr === 'failed' || f(item, 'failure') != null;
+        const savedPath = fs(item, 'savedPath').trim();
+        const detail = savedPath || fs(item, 'revisedPrompt').trim() || 'imageGeneration';
+        const label = cancelled
+            ? 'image generation cancelled'
+            : failed
+                ? 'image generation failed'
+                : savedPath
+                    ? `image generated: ${savedPath.length > 80 ? savedPath.slice(0, 79) + '…' : savedPath}`
+                    : 'image generated';
+        return {
+            tool: {
+                icon: failed || cancelled ? '❌' : '🖼️',
+                label,
+                toolType: 'tool' as const,
+                detail,
+                stepRef: `codex-app:item:${id}`,
+                status: failed ? 'failed' : cancelled ? 'cancelled' : 'completed',
+            },
+        };
+    }
+
     const itemStatus = f(item, 'status');
     const failed = typeof itemStatus === 'string'
         ? itemStatus === 'failed'
@@ -577,17 +668,39 @@ function count(value: unknown): number | null {
 
 function handleError(params: EvRec): CodexAppEventResult {
     const error = f(params, 'error') as EvRec | undefined;
-    const message = error ? fs(error, 'message') : 'unknown error';
-    const willRetry = f(params, 'willRetry') as boolean || false;
+    const rawMessage = error ? fs(error, 'message').trim() : '';
+    const rawDetails = error && typeof error['additionalDetails'] === 'string'
+        ? error['additionalDetails'].trim()
+        : '';
+    const detailText = rawDetails || rawMessage || 'unknown error';
+    const errorCode = error ? extractCodexErrorCode(error['codexErrorInfo']) : undefined;
+    const isUsageLimit = errorCode === 'usageLimitExceeded';
+    const willRetry = f(params, 'willRetry') === true;
     if (willRetry) {
+        const prefix = isUsageLimit
+            ? 'retrying (usage limit)'
+            : errorCode
+                ? `retrying (${errorCode})`
+                : 'retrying';
         return {
             tool: {
                 icon: '⚠️',
-                label: `retrying: ${message.slice(0, 80)}`,
+                label: `${prefix}: ${detailText.slice(0, 80)}`,
                 toolType: 'tool' as const,
-                detail: message,
+                detail: detailText,
             },
+            ...(errorCode ? { errorCode } : {}),
+            ...(isUsageLimit ? { isUsageLimit: true } : {}),
         };
     }
-    return { text: `\n❌ Codex error: ${message}` };
+    const header = isUsageLimit
+        ? 'Codex usage limit exceeded'
+        : errorCode
+            ? `Codex error (${errorCode})`
+            : 'Codex error';
+    return {
+        text: `\n❌ ${header}: ${detailText}`,
+        ...(errorCode ? { errorCode } : {}),
+        ...(isUsageLimit ? { isUsageLimit: true } : {}),
+    };
 }

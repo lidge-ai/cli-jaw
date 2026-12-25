@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { CLI_REGISTRY } from '../../cli/registry.js';
 import { buildCliDetectionEnv, prioritizeCliCandidates, readProcessPath, selectSpawnableCliPath,
     type CliDetection } from '../../core/cli-detect.js';
+import { isUnifiedGrokBinaryPath } from '../../core/cli-detection.js';
 import { splitPathList } from '../../core/runtime-path.js';
 import { applyCliEnvDefaults, mergeEnvWindowsSafe } from '../../agent/spawn-env.js';
 import type { CodeProviders } from '../provider.js';
@@ -18,7 +19,7 @@ import { readProviderLiveModels, type LiveCatalogProviderId, type ProviderLiveMo
 const MODES: Record<CodeProviderId, CodePermissionMode[]> = {
     'codex-app': ['ask', 'auto', 'read-only'],
     claude: ['ask', 'accept-edits', 'plan', 'auto-review', 'dont-ask', 'auto'],
-    cursor: ['ask', 'auto'], grok: ['auto'],
+    cursor: ['ask', 'auto'], grok: ['ask', 'auto'],
 };
 
 /** Filesystem-only discovery: catalogs must never execute a CLI or a login probe. */
@@ -27,7 +28,8 @@ function detect(binary: string): CliDetection {
     const extensions = process.platform === 'win32' ? ['.exe', '.com', '.cmd', '.bat'] : [''];
     const candidates = splitPathList(readProcessPath(env), process.platform)
         .flatMap(directory => extensions.map(extension => join(directory, binary + extension)))
-        .filter(candidate => existsSync(candidate));
+        .filter(candidate => existsSync(candidate))
+        .filter(candidate => binary !== 'cursor-agent' || !isUnifiedGrokBinaryPath(candidate));
     return selectSpawnableCliPath(prioritizeCliCandidates(binary, candidates));
 }
 

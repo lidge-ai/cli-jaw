@@ -1,9 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
     claudeCatalogToChoices,
     createClaudeCatalogScanner,
     parseClaudeBundleCatalog,
+    parseClaudeInitializeModels,
+    peekClaudeBundleCatalog,
+    probeClaudeInitializeCatalog,
+    resetClaudeBundleCatalogCacheForTest,
+    resolveClaudeBundleCatalog,
 } from '../../src/cli/claude-model-discovery.ts';
 
 /**
@@ -95,4 +103,87 @@ test('CMD-010: the first alias table wins when the bundle carries several', () =
         '{fable:"stale",opus:"stale",sonnet:"stale",haiku:"stale"}',
     ]);
     assert.equal(catalog.aliases['opus'], 'claude-opus-5');
+});
+
+test('CMD-011: parseClaudeInitializeModels extracts 2.1.357+ models, aliases (stripping [1m]), and oneMillion', () => {
+    const catalog = parseClaudeInitializeModels([
+        { value: 'default', resolvedModel: 'claude-opus-5-6' },
+        { value: 'opus', resolvedModel: 'claude-opus-5-6' },
+        { value: 'fable[1m]', resolvedModel: 'claude-fable-5-2' },
+        { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6' },
+        { value: 'haiku', resolvedModel: 'claude-haiku-5-5' },
+        { value: 'claude-opus-5-5', resolvedModel: 'claude-opus-5-5' },
+        { value: 'claude-opus-4-6[1m]', resolvedModel: 'claude-opus-4-6[1m]' },
+        { value: 'claude-haiku-4-5-20251001', resolvedModel: 'claude-haiku-4-5-20251001' },
+        { value: 'claude-mythos-5', resolvedModel: 'claude-mythos-5' },
+    ]);
+    assert.ok(catalog);
+    assert.deepEqual(catalog.firstParty, [
+        'claude-fable-5-2',
+        'claude-haiku-5-5',
+        'claude-opus-4-6',
+        'claude-opus-5-5',
+        'claude-opus-5-6',
+        'claude-sonnet-5-6',
+    ]);
+    assert.deepEqual(catalog.aliases, {
+        opus: 'claude-opus-5-6',
+        fable: 'claude-fable-5-2',
+        sonnet: 'claude-sonnet-5-6',
+        haiku: 'claude-haiku-5-5',
+    });
+    assert.deepEqual(catalog.oneMillion, ['claude-fable-5-2', 'claude-opus-4-6']);
+});
+
+test('CMD-012: resolveClaudeBundleCatalog falls back to stdio initialize probe and caches without spawning on peek', async () => {
+    resetClaudeBundleCatalogCacheForTest();
+    const dir = mkdtempSync(join(tmpdir(), 'jaw-claude-probe-'));
+    const bin = join(dir, 'fake-claude');
+    const script = [
+        `#!${process.execPath}`,
+        'process.stdin.setEncoding("utf8");',
+        'let buf = "";',
+        'process.stdin.on("data", (chunk) => {',
+        '  buf += chunk;',
+        '  for (const line of buf.split("\\n")) {',
+        '    if (!line.trim()) continue;',
+        '    const msg = JSON.parse(line);',
+        '    if (msg.type === "control_request" && msg.request?.subtype === "initialize") {',
+        '      process.stdout.write(JSON.stringify({',
+        '        type: "control_response",',
+        '        response: {',
+        '          subtype: "success",',
+        '          request_id: msg.request_id,',
+        '          response: {',
+        '            models: [',
+        '              { value: "opus", resolvedModel: "claude-opus-5-6" },',
+        '              { value: "sonnet", resolvedModel: "claude-sonnet-5-6" },',
+        '              { value: "fable[1m]", resolvedModel: "claude-fable-5-2" },',
+        '              { value: "haiku", resolvedModel: "claude-haiku-5-5" },',
+        '            ],',
+        '          },',
+        '        },',
+        '      }) + "\\n");',
+        '    }',
+        '  }',
+        '});',
+    ].join('\n');
+    try {
+        writeFileSync(bin, script, { mode: 0o755 });
+        chmodSync(bin, 0o755);
+
+        assert.equal(peekClaudeBundleCatalog(bin), null);
+        const direct = await probeClaudeInitializeCatalog(bin, 5000);
+        assert.ok(direct);
+        assert.equal(direct.aliases['opus'], 'claude-opus-5-6');
+        assert.equal(direct.aliases['fable'], 'claude-fable-5-2');
+
+        const resolved = await resolveClaudeBundleCatalog(bin);
+        assert.ok(resolved);
+        assert.deepEqual(resolved.firstParty, ['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6']);
+        assert.deepEqual(peekClaudeBundleCatalog(bin), resolved);
+    } finally {
+        resetClaudeBundleCatalogCacheForTest();
+        rmSync(dir, { recursive: true, force: true });
+    }
 });

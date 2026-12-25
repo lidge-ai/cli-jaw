@@ -10,7 +10,6 @@ import { asQuotaRecord as asRecord, quotaNumber, quotaPercent, quotaResetIso, re
 
 const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/zen/go/v1/usage';
 const OPENCODE_GO_MODELS_URL = 'https://opencode.ai/zen/go/v1/models';
-const OPENCODE_AUTH_FILE = join(os.homedir(), '.local/share/opencode/auth.json');
 const OPENCODE_GO_API_KEY_FILE = join(JAW_HOME, 'quota', 'opencode-go-api-key');
 
 type QuotaRecord = Record<string, unknown>;
@@ -18,6 +17,15 @@ type QuotaRecord = Record<string, unknown>;
 function readTrimmedEnv(name: string): string | null {
     const value = process.env[name]?.trim();
     return value || null;
+}
+
+export function getOpenCodeAuthFilePath(
+    env: NodeJS.ProcessEnv = process.env,
+    homeDir = os.homedir(),
+): string {
+    const xdgDataHome = env['XDG_DATA_HOME']?.trim();
+    const dataHome = xdgDataHome || join(homeDir, '.local', 'share');
+    return join(dataHome, 'opencode', 'auth.json');
 }
 
 function readApiKeyFromFile(filePath: string): string | null {
@@ -41,20 +49,37 @@ function readApiKeyFromSettings(): string | null {
     }
 }
 
+function extractOpenCodeGoKeyFromAuthJson(raw: string): string | null {
+    try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        const auth = parsed as Record<string, unknown>;
+        const entry = auth['opencode-go'];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+        const entryObj = entry as Record<string, unknown>;
+        if (entryObj['type'] !== undefined && entryObj['type'] !== 'api') return null;
+        const key = entryObj['key'];
+        return typeof key === 'string' && key.trim() ? key.trim() : null;
+    } catch {
+        return null;
+    }
+}
+
 export function readOpenCodeGoApiKey(): string | null {
     return readTrimmedEnv('OPENCODE_GO_API_KEY')
         ?? readApiKeyFromFile(OPENCODE_GO_API_KEY_FILE)
         ?? readApiKeyFromAuthFile()
-        ?? readApiKeyFromSettings();
+        ?? readApiKeyFromSettings()
+        ?? readTrimmedEnv('OPENCODE_API_KEY');
 }
 
 function readApiKeyFromAuthFile(): string | null {
+    const authContent = readTrimmedEnv('OPENCODE_AUTH_CONTENT');
+    if (authContent !== null) {
+        return extractOpenCodeGoKeyFromAuthJson(authContent);
+    }
     try {
-        const auth = JSON.parse(fs.readFileSync(OPENCODE_AUTH_FILE, 'utf8')) as Record<string, unknown>;
-        const entry = auth['opencode-go'];
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-        const key = (entry as Record<string, unknown>)['key'];
-        return typeof key === 'string' && key.trim() ? key.trim() : null;
+        return extractOpenCodeGoKeyFromAuthJson(fs.readFileSync(getOpenCodeAuthFilePath(), 'utf8'));
     } catch {
         return null;
     }

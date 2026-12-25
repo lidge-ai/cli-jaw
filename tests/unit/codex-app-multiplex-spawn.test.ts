@@ -240,6 +240,8 @@ test.mock.module('../../src/agent/codex-app-client.js', {
         // throws it, but the export must exist for the module mock to link.
         CodexSteerError: class CodexSteerError extends Error {},
         isRecoverableResumeError: (message: string) => /not found|no rollout|unknown thread/i.test(message),
+        isModelProviderMismatchError: () => false,
+        isActiveWriterConflictError: () => false,
     },
 });
 

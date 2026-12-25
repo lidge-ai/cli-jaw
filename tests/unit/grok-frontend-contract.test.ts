@@ -81,13 +81,13 @@ test('CLAUDE-E-FE-001: frontend presents claude-e as Claude E (retired)', () => 
     assert.match(cliStatus, /providerLabel\(name\)/);
 });
 
-test('GROK-FE-002: legacy settings fallback registry exposes grok-build without effort', () => {
+test('GROK-FE-002: legacy settings fallback registry exposes grok-build, grok-4.7, and reasoning efforts', () => {
     const constants = src('public/js/constants.ts');
     assert.match(constants, /grok:\s*\{/);
     assert.match(constants, /label:\s*'Grok'/);
-    assert.match(constants, /models:\s*\['grok-build', 'grok-composer-2\.5-fast'\]/);
-    assert.match(constants, /efforts:\s*\[\]/);
-    assert.match(constants, /unsupported by grok-build/);
+    assert.match(constants, /models:\s*\['grok-build', 'grok-composer-2\.5-fast', 'grok-4\.7'\]/);
+    assert.match(constants, /efforts:\s*\['low', 'medium', 'high', 'xhigh', 'max'\]/);
+    assert.match(constants, /--reasoning-effort/);
     assert.match(constants, /'kiro-code':\s*\{/);
     assert.match(constants, /label:\s*'Kiro'/);
     assert.match(constants, /models:\s*\[\s*'auto'/);
@@ -128,12 +128,12 @@ test('GROK-FE-003: quota renderer shows setup commands for status-only CLIs', ()
     }
 });
 
-test('GROK-FE-004: manager settings metadata treats Grok as normal CLI with disabled effort', () => {
+test('GROK-FE-004: manager settings metadata treats Grok as normal CLI with reasoning efforts', () => {
     const meta = src('public/manager/src/settings/pages/components/agent/agent-meta.ts');
     const employees = src('public/manager/src/settings/pages/components/employees-helpers.ts');
     assert.match(meta, /grok:\s*\{/);
-    assert.match(meta, /models:\s*\['grok-build', 'grok-composer-2\.5-fast'\]/);
-    assert.match(meta, /efforts:\s*\[\]/);
+    assert.match(meta, /models:\s*\['grok-build', 'grok-composer-2\.5-fast', 'grok-4\.7'\]/);
+    assert.match(meta, /efforts:\s*\['low', 'medium', 'high', 'xhigh', 'max'\]/);
     assert.match(employees, /'grok'/);
     assert.match(meta, /'codex-app':\s*\{/);
 });

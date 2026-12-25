@@ -10,7 +10,7 @@ import { SWITCHABLE_NATIVE_CLIS, resolveRuntimeTransport } from '../agent/runtim
 import { presentationMode } from '../shared/presentation.js';
 import type { MessengerChannel } from '../messaging/types.js';
 import { pickFirstReadyCli } from '../cli/readiness.js';
-import { PREVIOUS_DEFAULT_CLAUDE_MODEL, getDefaultClaudeModel, migrateLegacyClaudeValue } from '../cli/claude-models.js';
+import { PREVIOUS_DEFAULT_CLAUDE_MODELS, getDefaultClaudeModel, migrateLegacyClaudeValue } from '../cli/claude-models.js';
 import { resolveHomePath } from './path-expand.js';
 import {
     cloneAckDefaults,
@@ -227,9 +227,10 @@ export const MULTI_SESSION_DEFAULT_MIGRATION_ID = 'multi-session-default-v3' as 
 export const NATIVE_TRANSPORT_MIGRATION_ID = 'native-transport-default-v2' as const;
 export const LEGACY_NATIVE_TRANSPORT_MIGRATION_IDS = ['native-transport-default-v1'] as const;
 export const MAX_CONCURRENT_DEFAULT_MIGRATION_ID = 'max-concurrent-default-v1' as const;
-// Moves a home still on the shipped Claude default (claude-opus-4-8) to claude-opus-5-5,
-// once, after boot has read the installed Claude Code catalog (see server.ts).
-export const CLAUDE_DEFAULT_MODEL_MIGRATION_ID = 'claude-default-model-opus-5-5-v1' as const;
+// Moves a home still on a previously shipped Claude default (claude-opus-5-5 or claude-opus-4-8)
+// to claude-opus-5-6, once, after boot has read the installed Claude Code catalog (see server.ts).
+export const CLAUDE_DEFAULT_MODEL_MIGRATION_ID = 'claude-default-model-opus-5-6-v1' as const;
+export const LEGACY_CLAUDE_DEFAULT_MODEL_MIGRATION_IDS = ['claude-default-model-opus-5-5-v1'] as const;
 // The schema version that introduced the session-default flip. Its migration marker is
 // keyed to this boundary, not to SETTINGS_SCHEMA_VERSION, so later schema bumps do not
 // re-ask a question the user has already answered.
@@ -264,7 +265,7 @@ export type MaxConcurrentDefaultMigration = {
 };
 
 export type ClaudeDefaultModelMigration = {
-    id: typeof CLAUDE_DEFAULT_MODEL_MIGRATION_ID;
+    id: typeof CLAUDE_DEFAULT_MODEL_MIGRATION_ID | (typeof LEGACY_CLAUDE_DEFAULT_MODEL_MIGRATION_IDS)[number];
     state: 'applied' | 'already-at-target' | 'left-in-place';
     from?: string;
     to?: string;
@@ -1304,6 +1305,11 @@ function validateMaxConcurrentDefaultMigration(value: unknown): void {
     }
 }
 
+function isClaudeDefaultModelMigrationId(value: unknown): boolean {
+    return value === CLAUDE_DEFAULT_MODEL_MIGRATION_ID
+        || (LEGACY_CLAUDE_DEFAULT_MODEL_MIGRATION_IDS as readonly unknown[]).includes(value);
+}
+
 function validateClaudeDefaultModelMigration(value: unknown): void {
     if (value === null || value === undefined) return;
     if (!isPlainRecord(value)) throw new Error('invalid_claude_default_model_migration');
@@ -1312,7 +1318,7 @@ function validateClaudeDefaultModelMigration(value: unknown): void {
     const validState = CLAUDE_DEFAULT_MODEL_MIGRATION_STATES.includes(
         value['state'] as (typeof CLAUDE_DEFAULT_MODEL_MIGRATION_STATES)[number],
     );
-    if (keys.some((key) => !allowed.has(key)) || value['id'] !== CLAUDE_DEFAULT_MODEL_MIGRATION_ID || !validState
+    if (keys.some((key) => !allowed.has(key)) || !isClaudeDefaultModelMigrationId(value['id']) || !validState
         || ('from' in value && typeof value['from'] !== 'string')
         || ('to' in value && typeof value['to'] !== 'string')) {
         throw new Error('invalid_claude_default_model_migration');
@@ -1483,7 +1489,7 @@ export function applyClaudeDefaultModelMigration(
     const block = isPlainRecord(perCli['claude']) ? perCli['claude'] : {};
     const current = typeof block['model'] === 'string' ? block['model'] : '';
     const target = getDefaultClaudeModel();
-    if (current === PREVIOUS_DEFAULT_CLAUDE_MODEL) {
+    if ((PREVIOUS_DEFAULT_CLAUDE_MODELS as readonly string[]).includes(current)) {
         perCli['claude'] = { ...block, model: target };
         s['claudeDefaultModelMigration'] = { id: CLAUDE_DEFAULT_MODEL_MIGRATION_ID, state: 'applied', from: current, to: target };
     } else if (current === target) {
