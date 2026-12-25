@@ -88,12 +88,15 @@ for (const [label, args] of ULTRACODE_PATHS) {
 // ─── Ladder exposure ─────────────────────────────────
 
 test('UC-010: ultracode is offered only where xhigh is supported', () => {
+    assert.ok(claudeModelSupportsXhigh('claude-opus-5-6'));
     assert.ok(claudeModelSupportsXhigh('claude-opus-5'));
     assert.ok(claudeModelSupportsXhigh('claude-opus-5-5'));
+    assert.ok(claudeModelSupportsXhigh('claude-fable-5-2'));
     assert.ok(claudeModelSupportsXhigh('claude-fable-5-1'));
+    assert.ok(claudeModelSupportsXhigh('claude-haiku-5-5'));
     assert.ok(claudeModelSupportsXhigh('opus'));
+    assert.ok(claudeModelSupportsXhigh('haiku'));
     assert.equal(claudeModelSupportsXhigh('claude-haiku-4-5'), false);
-    assert.equal(claudeModelSupportsXhigh('haiku'), false);
     assert.equal(claudeModelSupportsXhigh('claude-3-5-sonnet-20241022'), false);
 });
 

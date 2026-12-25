@@ -1,13 +1,19 @@
 import { normalizeNativePermissions } from './permissions.js';
 import { acpRecord } from './session.js';
 
-/** Restrictive native policy is unverified on Grok 1.0.13; never silently widen it. */
+/** Map validated native permission policies to Grok ACP launch flags. */
 export function grokAcpArgs(value: unknown): string[] {
-    const permissions = normalizeNativePermissions(value);
-    if (permissions !== 'auto') {
-        throw new Error('grok_acp_restrictive_policy_unverified: select print transport for restrictive permissions');
+    if (value === 'ask') {
+        return ['--permission-mode', 'default', 'agent', '--no-leader', 'stdio'];
     }
-    return ['agent', '--no-leader', '--always-approve', 'stdio'];
+    const permissions = normalizeNativePermissions(value);
+    if (permissions === 'auto') {
+        return ['agent', '--no-leader', '--always-approve', 'stdio'];
+    }
+    if (permissions === 'safe') {
+        return ['--permission-mode', 'default', 'agent', '--no-leader', 'stdio'];
+    }
+    throw new Error('grok_acp_restrictive_policy_unverified: select print transport for restrictive permissions');
 }
 
 /** Select an existing login mechanism; never silently change auth identity. */
@@ -43,14 +49,16 @@ export function grokModelSelection(setup: unknown, requested?: string | null, ef
     if (!selected) throw new Error('grok_model_not_advertised');
     if (!effort) return { modelId };
     identifier(effort);
-    const meta = acpRecord(selected['_meta']);
+    const meta = selected['_meta'] === undefined ? {} : acpRecord(selected['_meta']);
     const choices = meta['reasoningEfforts'];
-    if (meta['supportsReasoningEffort'] !== true || !Array.isArray(choices) || choices.length > 64) {
+    if (meta['supportsReasoningEffort'] === false || !Array.isArray(choices) || choices.length > 64) {
         throw new Error('grok_effort_unavailable');
     }
     const values = new Set<string>();
     for (const entry of choices) {
-        const value = identifier(acpRecord(entry)['value']);
+        const record = acpRecord(entry);
+        const raw = record['value'] !== undefined ? record['value'] : record['id'];
+        const value = identifier(raw);
         if (values.has(value)) throw new Error('grok_ambiguous_effort');
         values.add(value);
     }

@@ -14,6 +14,13 @@ export type AgyCapabilities = {
     addDir: boolean;
     dangerousSkipPermissions: boolean;
     sandbox: boolean;
+    effort?: boolean;
+    mode?: boolean;
+    outputFormat?: boolean;
+    inputFormat?: boolean;
+    jsonSchema?: boolean;
+    disableSlashCommands?: boolean;
+    settings?: boolean;
     usedFallback?: boolean;
     probeError?: string;
 };
@@ -28,6 +35,13 @@ export const DEFAULT_AGY_CAPABILITIES: AgyCapabilities = {
     addDir: true,
     dangerousSkipPermissions: true,
     sandbox: false,
+    effort: false,
+    mode: false,
+    outputFormat: false,
+    inputFormat: false,
+    jsonSchema: false,
+    disableSlashCommands: false,
+    settings: false,
     usedFallback: true,
 };
 
@@ -39,7 +53,7 @@ type CacheEntry = {
 const cache = new Map<string, CacheEntry>();
 
 function hasLongFlag(text: string, flag: string): boolean {
-    return new RegExp(`(^|\\s)${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`, 'm').test(text);
+    return new RegExp(`(^|\\s)${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$|=)`, 'm').test(text);
 }
 
 function hasShortFlag(text: string, flag: string): boolean {
@@ -71,6 +85,13 @@ export function parseAgyHelp(helpText: string, versionText = ''): AgyCapabilitie
         addDir: hasLongFlag(helpText, '--add-dir'),
         dangerousSkipPermissions: hasLongFlag(helpText, '--dangerously-skip-permissions'),
         sandbox: hasLongFlag(helpText, '--sandbox'),
+        effort: hasLongFlag(helpText, '--effort'),
+        mode: hasLongFlag(helpText, '--mode'),
+        outputFormat: hasLongFlag(helpText, '--output-format'),
+        inputFormat: hasLongFlag(helpText, '--input-format'),
+        jsonSchema: hasLongFlag(helpText, '--json-schema'),
+        disableSlashCommands: hasLongFlag(helpText, '--disable-slash-commands'),
+        settings: hasLongFlag(helpText, '--settings'),
     };
 }
 

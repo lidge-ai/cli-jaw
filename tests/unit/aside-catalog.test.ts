@@ -217,19 +217,48 @@ test('discovery preserves settings/model bytes and a mismatched preferred effort
 });
 
 
-test('unsupported advertised ultra/ultrabrowse cannot become executable efforts', async t => {
+test('ultrabrowse is supported while unsupported advertised ultra cannot become an executable effort', async t => {
     const f = await fixture(t);
     await f.put('models.json', models([model('ok', { thinkingLevelMap: { high: 'high', ultra: 'ultra', ultrabrowse: 'ultrabrowse' } })]));
     const catalog = await f.read();
-    assert.deepEqual(catalog.entries[0]?.efforts, ['high']);
-    assert.deepEqual(catalog.entries[0]?.thinkingLevelMap, { high: 'high' });
-    for (const level of ['ultra', 'ultrabrowse']) {
-        assert.throws(() => resolveAsideSelection(catalog, 'custom/ok', level), error('effort_unavailable'));
-        await f.put('settings.json', { defaultModel: { provider: 'custom', modelId: 'ok', thinkingLevel: level } });
-        const invalid = await f.read();
-        assert.equal(invalid.defaultModel, null);
-        assert.equal(invalid.diagnostics[0]?.code, 'malformed_catalog');
+    assert.deepEqual(catalog.entries[0]?.efforts, ['high', 'ultrabrowse']);
+    assert.deepEqual(catalog.entries[0]?.thinkingLevelMap, { high: 'high', ultrabrowse: 'ultrabrowse' });
+    assert.equal(resolveAsideSelection(catalog, 'custom/ok', 'ultrabrowse').effort, 'ultrabrowse');
+    await f.put('settings.json', { defaultModel: { provider: 'custom', modelId: 'ok', thinkingLevel: 'ultrabrowse', speed: 'ultrafast' } });
+    const valid = await f.read();
+    assert.equal(valid.configuredDefault?.thinkingLevel, 'ultrabrowse');
+    assert.equal(valid.configuredDefault?.speed, 'ultrafast');
+    assert.equal(resolveAsideSelection(valid).effort, 'ultrabrowse');
+    assert.equal(resolveAsideSelection(valid).speed, 'ultrafast');
+
+    assert.throws(() => resolveAsideSelection(catalog, 'custom/ok', 'ultra'), error('effort_unavailable'));
+    await f.put('settings.json', { defaultModel: { provider: 'custom', modelId: 'ok', thinkingLevel: 'ultra' } });
+    const invalid = await f.read();
+    assert.equal(invalid.defaultModel, null);
+    assert.equal(invalid.diagnostics[0]?.code, 'malformed_catalog');
+});
+
+test('local account selector allows u0:<PROFILE_ID> and maps to base u<N> directory while rejecting traversal', async t => {
+    const f = await fixture(t);
+    await f.put('models.json', models([model('profile-model')]));
+    await f.put('settings.json', { defaultModel: { provider: 'custom', modelId: 'profile-model', speed: 'fast' } });
+    const scoped: AsideContext = { account: 'u0:work_profile-1', host: 'local' };
+    const catalog = await f.read(scoped);
+    assert.equal(catalog.status, 'available');
+    assert.equal(catalog.context.account, 'u0:work_profile-1');
+    assert.equal(catalog.entries[0]?.modelId, 'profile-model');
+    assert.equal(catalog.configuredDefault?.speed, 'fast');
+    const selection = resolveAsideSelection(catalog);
+    assert.equal(selection.account, 'u0:work_profile-1');
+    assert.equal(selection.speed, 'fast');
+
+    for (const badAccount of ['u0:', 'u0:../1', 'u0:a/b', 'u0:has space', `u0:${'a'.repeat(129)}`]) {
+        await assert.rejects(f.read({ account: badAccount, host: 'local' }), error('invalid_context'));
     }
+    await f.put('settings.json', { defaultModel: { provider: 'custom', modelId: 'profile-model', speed: 'turbo' } });
+    const badSpeed = await f.read(scoped);
+    assert.equal(badSpeed.defaultModel, null);
+    assert.equal(badSpeed.diagnostics[0]?.code, 'malformed_catalog');
 });
 
 

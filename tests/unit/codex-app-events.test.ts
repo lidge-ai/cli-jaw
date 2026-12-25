@@ -459,3 +459,105 @@ test('a runtime that reports no window, or no total at all, does not get a fabri
 });
 
 function createCtx2() { const c = createCtx(); c.sessionId = 'thread-a'; return c; }
+
+test('codex-app handleError classifies 0.179.0 codexErrorInfo, prefers additionalDetails, and isolates usageLimitExceeded', () => {
+    const usageLimit = extractLane('error', {
+        willRetry: false,
+        error: {
+            message: 'limit reached',
+            additionalDetails: 'You hit your usage limit. Try again at 3:37 PM.',
+            codexErrorInfo: 'usageLimitExceeded',
+        },
+    }, createCtx());
+    assert.equal(usageLimit?.errorCode, 'usageLimitExceeded');
+    assert.equal(usageLimit?.isUsageLimit, true);
+    assert.match(usageLimit?.text ?? '', /Codex usage limit exceeded: You hit your usage limit/);
+
+    const rateLimit = extractLane('error', {
+        willRetry: true,
+        error: {
+            message: 'Reconnecting... 1/5',
+            additionalDetails: 'Rate limit reached. Try again in 6s.',
+            codexErrorInfo: 'rateLimitExceeded',
+        },
+    }, createCtx());
+    assert.equal(rateLimit?.errorCode, 'rateLimitExceeded');
+    assert.equal(rateLimit?.isUsageLimit, undefined);
+    assert.match(rateLimit?.tool?.label ?? '', /retrying \(rateLimitExceeded\): Rate limit reached/);
+
+    for (const code of [
+        'gatewaySpendLimitExceeded',
+        'apiKeySpendLimitExceeded',
+        'projectSpendLimitExceeded',
+        'organizationSpendLimitExceeded',
+        'modelNotFound',
+        'policyCapacityUnavailable',
+        'bioPolicy',
+        'inferenceHookDenied',
+        'sessionBudgetExceeded',
+        'misalignmentPolicyViolation',
+        'tooManyDenials',
+        'cyberPolicy',
+        'flexUnavailable',
+        'activeTurnNotSteerable',
+    ]) {
+        const res = extractLane('error', {
+            willRetry: false,
+            error: { message: 'detail', codexErrorInfo: code },
+        }, createCtx());
+        assert.equal(res?.errorCode, code);
+        assert.equal(res?.isUsageLimit, undefined);
+        assert.match(res?.text ?? '', new RegExp(`Codex error \\(${code}\\): detail`));
+    }
+
+    // Tagged object codexErrorInfo extracts the known tag.
+    const tagged = extractLane('error', {
+        willRetry: true,
+        error: {
+            message: 'stream failed',
+            codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } },
+        },
+    }, createCtx());
+    assert.equal(tagged?.errorCode, 'httpConnectionFailed');
+    assert.equal(tagged?.isUsageLimit, undefined);
+
+    // Unknown/secret codexErrorInfo is dropped and never echoed.
+    const unknown = extractLane('error', {
+        willRetry: false,
+        error: { message: 'oops', codexErrorInfo: 'sk-proj-SECRET' },
+    }, createCtx());
+    assert.equal(unknown?.errorCode, undefined);
+    assert.equal(unknown?.text, '\n❌ Codex error: oops');
+    assert.ok(!(unknown?.text ?? '').includes('SECRET'));
+});
+
+test('codex-app handles imageGeneration on item/started and item/completed', () => {
+    const started = extractLane('item/started', {
+        item: { type: 'imageGeneration', id: 'img_1', revisedPrompt: 'a serene mountain lake' },
+    }, createCtx());
+    assert.equal(started?.tool?.icon, '🖼️');
+    assert.equal(started?.tool?.label, 'generate image: a serene mountain lake');
+    assert.equal(started?.tool?.status, 'running');
+    assert.equal(started?.tool?.stepRef, 'codex-app:item:img_1');
+
+    const completed = extractLane('item/completed', {
+        item: { type: 'imageGeneration', id: 'img_1', status: 'completed', savedPath: '/tmp/lake.png' },
+    }, createCtx());
+    assert.equal(completed?.tool?.icon, '🖼️');
+    assert.equal(completed?.tool?.label, 'image generated: /tmp/lake.png');
+    assert.equal(completed?.tool?.status, 'completed');
+
+    const failed = extractLane('item/completed', {
+        item: { type: 'imageGeneration', id: 'img_2', status: 'failed', failure: { reason: 'policy' } },
+    }, createCtx());
+    assert.equal(failed?.tool?.icon, '❌');
+    assert.equal(failed?.tool?.label, 'image generation failed');
+    assert.equal(failed?.tool?.status, 'failed');
+
+    const cancelled = extractLane('item/completed', {
+        item: { type: 'imageGeneration', id: 'img_3', status: 'cancelled' },
+    }, createCtx());
+    assert.equal(cancelled?.tool?.icon, '❌');
+    assert.equal(cancelled?.tool?.label, 'image generation cancelled');
+    assert.equal(cancelled?.tool?.status, 'cancelled');
+});

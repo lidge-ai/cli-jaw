@@ -195,6 +195,9 @@ export function ensureOpencodeAlwaysAllowPermissions(
 
 /** Full concrete identity; changing any selector starts a fresh Aside session. */
 export function buildAsideResumeKey(selection: AsideSelection, cwd: string, policy: 'auto' | 'safe'): string {
-    return JSON.stringify(['aside-v1', selection.account, selection.host, selection.provider,
-        selection.modelId, selection.effort, cwd, policy]);
+    return JSON.stringify([
+        'aside-v1', selection.account, selection.host, selection.provider,
+        selection.modelId, selection.effort, cwd, policy,
+        ...(selection.speed ? [selection.speed] : []),
+    ]);
 }

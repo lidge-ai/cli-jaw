@@ -44,6 +44,7 @@ class FakeCodexAppClient extends EventEmitter {
     readonly listenersByScope = new Map<string, Set<TurnHandler>>();
     readonly startCalls: Array<{ scope: string; options: unknown }> = [];
     readonly resumeCalls: Array<{ scope: string; threadId: string; options: unknown }> = [];
+    readonly forkCalls: Array<{ scope: string; threadId: string; options: unknown }> = [];
     readonly interruptCalls: string[] = [];
     readonly closeScopeCalls: string[] = [];
     readonly listenRoles: Array<{ scope: string; role: string | undefined }> = [];
@@ -97,8 +98,33 @@ class FakeCodexAppClient extends EventEmitter {
         this.resumeCalls.push({ scope, threadId, options });
         if (this.resumeThreadGate) await this.resumeThreadGate.promise;
         if (threadId.startsWith('missing-')) throw new Error(`no rollout found for thread id ${threadId}`);
+        if (threadId.startsWith('mismatch-')) {
+            const err = new Error('JSON-RPC error -32600: model provider mismatch');
+            (err as Error & { data?: unknown }).data = { type: 'modelProviderMismatch' };
+            throw err;
+        }
+        if (threadId.startsWith('writer-conflict-')) {
+            const err = new Error(`JSON-RPC error -32600: thread ${threadId} already has an active writer`);
+            (err as Error & { code?: unknown }).code = -32600;
+            throw err;
+        }
+        if (threadId.startsWith('policy-conflict-')) {
+            const err = new Error('JSON-RPC error -32600: provider mismatch');
+            (err as Error & { data?: unknown }).data = { type: 'modelProviderPolicyConflict' };
+            throw err;
+        }
         this.threads.set(scope, threadId);
         return threadId;
+    }
+
+    async forkThread(scope: string, threadId: string, options: unknown): Promise<string> {
+        this.forkCalls.push({ scope, threadId, options });
+        if (threadId.includes('fork-missing')) {
+            throw new Error(`no rollout found for thread id ${threadId}`);
+        }
+        const forkedId = `forked-${threadId}-${fakeState.nextThread++}`;
+        this.threads.set(scope, forkedId);
+        return forkedId;
     }
 
     async interruptTurn(scope: string): Promise<void> {
@@ -153,6 +179,18 @@ mock.module('../../src/agent/codex-app-client.js', {
     namedExports: {
         CodexAppClient: FakeCodexAppClient,
         isRecoverableResumeError: (message: string) => /not found|no rollout found|unknown thread/i.test(message),
+        isModelProviderMismatchError: (err: unknown) => {
+            const rec = err && typeof err === 'object' ? err as Record<string, unknown> : null;
+            const data = rec?.['data'] && typeof rec['data'] === 'object' ? rec['data'] as Record<string, unknown> : null;
+            if (data?.['type'] === 'modelProviderPolicyConflict' || data?.['type'] === 'modelProviderNotConfigured') return false;
+            if (data?.['type'] === 'modelProviderMismatch') return true;
+            return typeof rec?.['message'] === 'string' && /provider mismatch/i.test(rec['message']);
+        },
+        isActiveWriterConflictError: (err: unknown) => {
+            const rec = err && typeof err === 'object' ? err as Record<string, unknown> : null;
+            return rec?.['code'] === -32600 && typeof rec['message'] === 'string'
+                && rec['message'].toLowerCase().includes('already has an active writer');
+        },
     },
 });
 
@@ -836,6 +874,60 @@ test('a resume that falls back to a fresh start still drops that binding', async
     });
     assert.notEqual(next.threadId, startedThread, 'the fallback thread must not survive the reset either');
     next.release();
+});
+
+test('resumeThread falls back to forkThread on modelProviderMismatch and active writer conflict', async () => {
+    const model = 'fork-fallback-model';
+    const token1 = await pool.prepareCodexAppHost(prepareOptions({ model }));
+    const lease1 = await pool.acquireCodexAppLane(token1, {
+        scopeKey: 'scope-mismatch',
+        bucketKey: bucket('scope-mismatch', model),
+        storedThreadId: 'mismatch-thr-1',
+    });
+    assert.ok(lease1.threadId.startsWith('forked-mismatch-thr-1-'));
+    assert.equal(lease1.resumedThread, true);
+    const client = clientAt(fakeState.instances.length - 1);
+    assert.equal(client.forkCalls.length, 1);
+    assert.equal(client.startCalls.length, 0);
+    lease1.release();
+
+    const token2 = await pool.prepareCodexAppHost(prepareOptions({ model }));
+    const lease2 = await pool.acquireCodexAppLane(token2, {
+        scopeKey: 'scope-writer',
+        bucketKey: bucket('scope-writer', model),
+        storedThreadId: 'writer-conflict-thr-2',
+    });
+    assert.ok(lease2.threadId.startsWith('forked-writer-conflict-thr-2-'));
+    assert.equal(lease2.resumedThread, true);
+    assert.equal(client.forkCalls.length, 2);
+    assert.equal(client.startCalls.length, 0);
+    lease2.release();
+
+    // Recoverable fork failure falls back to startThread (resumedThread: false).
+    const token3 = await pool.prepareCodexAppHost(prepareOptions({ model }));
+    const lease3 = await pool.acquireCodexAppLane(token3, {
+        scopeKey: 'scope-fork-missing',
+        bucketKey: bucket('scope-fork-missing', model),
+        storedThreadId: 'mismatch-fork-missing-3',
+    });
+    assert.ok(lease3.threadId.startsWith('thread-'));
+    assert.equal(lease3.resumedThread, false);
+    assert.equal(client.forkCalls.length, 3);
+    assert.equal(client.startCalls.length, 1);
+    lease3.release();
+
+    // Policy conflict fails closed (never forks or starts a new thread).
+    const token4 = await pool.prepareCodexAppHost(prepareOptions({ model }));
+    await assert.rejects(
+        pool.acquireCodexAppLane(token4, {
+            scopeKey: 'scope-policy',
+            bucketKey: bucket('scope-policy', model),
+            storedThreadId: 'policy-conflict-thr-4',
+        }),
+        /provider mismatch/i,
+    );
+    assert.equal(client.forkCalls.length, 3);
+    assert.equal(client.startCalls.length, 1);
 });
 
 test('shutdown is deadline-bound, rejects waiters, and memoizes the first deadline and reserve', async () => {

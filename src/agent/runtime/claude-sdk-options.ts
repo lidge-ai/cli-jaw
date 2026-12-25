@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 import type { Options, PermissionMode } from '@anthropic-ai/claude-agent-sdk';
+import { isClaudeMandatoryThinkingModel, normalizeClaudeSdkEffort } from '../../cli/claude-models.js';
 
 export interface PreparedClaudeOptions {
     cwd: string;
@@ -9,7 +10,7 @@ export interface PreparedClaudeOptions {
     systemPrompt: string;
     resumeSessionId?: string;
     permissions: 'auto' | 'safe';
-    effort?: Options['effort'];
+    effort?: Options['effort'] | 'ultracode';
     fastMode: boolean;
     /** Code only: the exact SDK permission mode. Jaw-shaped inputs omit it and keep auto/safe. */
     sdkMode?: PermissionMode;
@@ -26,7 +27,7 @@ const PREPARED_KEYS = new Set([
     'sdkMode', 'sessionGrants', 'allowDangerouslySkipPermissions', 'thinking',
 ]);
 const SDK_MODES: ReadonlySet<PermissionMode> = new Set(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto']);
-const EFFORTS: ReadonlySet<Options['effort']> = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const EFFORTS: ReadonlySet<unknown> = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultracode']);
 
 function validString(value: unknown, allowEmpty = false): value is string {
     return typeof value === 'string' && !value.includes('\0')
@@ -80,19 +81,33 @@ function validatePrepared(input: PreparedClaudeOptions): void {
     }
 }
 
+type ClaudeSettingsObject = Exclude<NonNullable<Options['settings']>, string>;
+
 /**
- * Thinking on = adaptive with summarized display, off = disabled; both set the matching
- * session flags. Omitted (jaw) adds nothing, so the jaw options object is unchanged.
+ * Thinking on = adaptive with summarized display, off = disabled (unless the model
+ * mandates thinking, in which case disabling is omitted so Claude 2.1.355+ does not
+ * fail at startup); both set the matching session flags. Omitted (jaw) adds nothing.
  */
-function claudeThinkingOptions(thinking: boolean | undefined, fastMode: boolean): Pick<Options, 'thinking' | 'settings'> {
-    const settings: NonNullable<Options['settings']> = {
+function claudeThinkingOptions(
+    model: string,
+    thinking: boolean | undefined,
+    fastMode: boolean,
+    ultracode: boolean,
+): Pick<Options, 'thinking' | 'settings'> {
+    const effectiveThinking = thinking === false && isClaudeMandatoryThinkingModel(model)
+        ? undefined
+        : thinking;
+    const settings: ClaudeSettingsObject & { ultracode?: boolean } = {
         ...(fastMode ? { fastMode: true } : {}),
-        ...(thinking === undefined ? {} : { alwaysThinkingEnabled: thinking, showThinkingSummaries: thinking }),
+        ...(ultracode ? { ultracode: true } : {}),
+        ...(effectiveThinking === undefined
+            ? {}
+            : { alwaysThinkingEnabled: effectiveThinking, showThinkingSummaries: effectiveThinking }),
     };
     return {
-        ...(thinking === true ? { thinking: { type: 'adaptive', display: 'summarized' } } : {}),
-        ...(thinking === false ? { thinking: { type: 'disabled' } } : {}),
-        ...(Object.keys(settings).length > 0 ? { settings } : {}),
+        ...(effectiveThinking === true ? { thinking: { type: 'adaptive', display: 'summarized' } } : {}),
+        ...(effectiveThinking === false ? { thinking: { type: 'disabled' } } : {}),
+        ...(Object.keys(settings).length > 0 ? { settings: settings as NonNullable<Options['settings']> } : {}),
     };
 }
 
@@ -100,6 +115,7 @@ function claudeThinkingOptions(thinking: boolean | undefined, fastMode: boolean)
 export function buildClaudeSdkOptions(input: PreparedClaudeOptions): Options {
     validatePrepared(input);
     const env = snapshotEnv(input.env);
+    const normalizedEffort = normalizeClaudeSdkEffort(input.effort);
     return {
         cwd: input.cwd,
         pathToClaudeCodeExecutable: input.binary,
@@ -113,8 +129,9 @@ export function buildClaudeSdkOptions(input: PreparedClaudeOptions): Options {
             ? { allowDangerouslySkipPermissions: true } : {}),
         ...(input.model && input.model !== 'default' ? { model: input.model } : {}),
         // Match Claude print/resume args: medium leaves the provider's configured effort intact.
-        ...(input.effort !== undefined && input.effort !== 'medium' ? { effort: input.effort } : {}),
-        ...claudeThinkingOptions(input.thinking, input.fastMode),
+        ...(normalizedEffort.effort !== undefined && normalizedEffort.effort !== 'medium'
+            ? { effort: normalizedEffort.effort } : {}),
+        ...claudeThinkingOptions(input.model, input.thinking, input.fastMode, normalizedEffort.ultracode),
         ...(input.resumeSessionId !== undefined ? { resume: input.resumeSessionId } : {}),
     };
 }

@@ -105,3 +105,12 @@ test('thinking ids fail closed rather than dropping the axis they encode', () =>
     assert.equal(cursorAcpModel('claude-opus-4-7', ADVERTISED), undefined, 'already advertised, so untouched');
     assert.ok(ADVERTISED.includes('claude-opus-4-7'));
 });
+
+test('peels known effort suffixes (including minimal) for live-advertised models outside static registry', () => {
+    assert.equal(cursorAcpModel('claude-fable-5-1-high', ADVERTISED, 'high'), 'claude-fable-5-1');
+    assert.equal(cursorAcpModel('gemini-3.8-flash-minimal', ADVERTISED, 'minimal'), 'gemini-3.8-flash');
+    assert.equal(cursorAcpModel('cursor-grok-9-high', ['grok-9'], 'high'), 'grok-9');
+    // Effort must still agree and full advertised ids stay untouched.
+    assert.equal(cursorAcpModel('claude-fable-5-1-high', ADVERTISED, 'medium'), undefined);
+    assert.equal(cursorAcpModel('gpt-7-super-high', ['gpt-7-super-high', 'gpt-7-super'], 'high'), undefined);
+});

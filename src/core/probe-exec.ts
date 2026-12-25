@@ -76,12 +76,24 @@ export function probeExec(binary: string, args: string[], opts: ProbeExecOptions
 }
 
 /**
- * Shared grok auth probe (#382): readiness and the quota route ran the same
- * `grok models` command through separate execFileSync calls. Returns the
- * stdout when the CLI answered with a model list, else null.
+ * Shared grok auth probe (#382): readiness and the quota route share this check.
+ * Treats a non-empty `XAI_API_KEY` as authenticated; otherwise runs `grok models`
+ * with `GROK_DISABLE_AUTOUPDATER=1` and inspects the text for login state
+ * (Grok can exit 0 even when logged out).
  */
-export function probeGrokModels(binaryPath: string): string | null {
-    const r = probeExec(binaryPath, ['models']);
+export function probeGrokModels(binaryPath: string, opts: { env?: NodeJS.ProcessEnv } = {}): string | null {
+    const baseEnv = opts.env ?? process.env;
+    if (typeof baseEnv['XAI_API_KEY'] === 'string' && baseEnv['XAI_API_KEY'].trim().length > 0) {
+        return 'XAI_API_KEY';
+    }
+    const r = probeExec(binaryPath, ['models'], {
+        env: { ...baseEnv, GROK_DISABLE_AUTOUPDATER: '1' },
+    });
     if (r.status !== 0) return null;
-    return r.stdout.includes('grok-build') || r.stdout.includes('Available models') ? r.stdout : null;
+    const combined = `${r.stdout}\n${r.stderr}`;
+    const lower = combined.toLowerCase();
+    if (lower.includes('not authenticated') || lower.includes('not logged in')) {
+        return null;
+    }
+    return lower.includes('you are logged in') ? (r.stdout || combined) : null;
 }

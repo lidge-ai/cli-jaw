@@ -20,6 +20,9 @@ export interface AcpSessionOptions {
     ownedProcessOptions?: OwnedProcessOptions;
     registry?: RuntimeRequests;
     clientMetadata?: Record<string, unknown>;
+    initializeMeta?: Record<string, unknown>;
+    cancelMeta?: Record<string, unknown>;
+    onExtensionNotification?(method: string, params: unknown): void;
     failed?(error: Error): void;
 }
 type Request = ReturnType<AcpConnection['request']>;
@@ -159,8 +162,12 @@ export class AcpSession {
             const init = acpRecord(await this.rpc('initialize', { protocolVersion: 1,
                 clientInfo: { name: 'cli-jaw', version: '1' },
                 clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false,
-                    ...(this.options.clientMetadata === undefined ? {} : { _meta: this.options.clientMetadata }) } }));
-            if (init['protocolVersion'] !== 1) throw new Error('acp_protocol_unsupported');
+                    ...(this.options.clientMetadata === undefined ? {} : { _meta: this.options.clientMetadata }) },
+                ...(this.options.initializeMeta === undefined ? {} : { _meta: this.options.initializeMeta }) }));
+            const protocolVersion = init['protocolVersion'];
+            if (typeof protocolVersion !== 'number' || !Number.isSafeInteger(protocolVersion) || protocolVersion < 1) {
+                throw new Error('acp_protocol_unsupported');
+            }
             this.capabilities = acpRecord(init['agentCapabilities']);
             const selected = typeof input.authMethodId === 'function'
                 ? input.authMethodId(structuredClone(init)) : input.authMethodId;
@@ -204,22 +211,39 @@ export class AcpSession {
         finally { this.controlBusy = false; }
     }
 
-    async setModel(modelId: string, meta?: Record<string, unknown>): Promise<void> {
+    async setModel(
+        modelId: string,
+        meta?: Record<string, unknown>,
+        options?: { fallbackWithoutMetaOnRpcError?: boolean },
+    ): Promise<void> {
         if (!this.idle) throw new Error('acp_model_busy');
         const selected = acpString(modelId);
         if (!selected.trim()) throw new Error('acp_invalid_string');
         const metadata = meta === undefined ? undefined : copyModelMeta(meta);
         if (!this.idle) throw new Error('acp_model_busy');
         this.controlBusy = true;
+        const applyResult = (result: unknown) => {
+            acpRecord(result); // ACP acknowledges with an object, normally {}.
+            const models = this.setup['models'];
+            if (models !== undefined && models !== null) {
+                this.setup = { ...this.setup, models: { ...acpRecord(models), currentModelId: selected } };
+            }
+        };
         try {
-            await this.rpc('session/set_model', { sessionId: this.id, modelId: selected,
-                ...(metadata === undefined ? {} : { _meta: metadata }) }, result => {
-                acpRecord(result); // ACP acknowledges with an object, normally {}.
-                const models = this.setup['models'];
-                if (models !== undefined && models !== null) {
-                    this.setup = { ...this.setup, models: { ...acpRecord(models), currentModelId: selected } };
+            if (metadata !== undefined && options?.fallbackWithoutMetaOnRpcError) {
+                try {
+                    await this.rpc('session/set_model', { sessionId: this.id, modelId: selected, _meta: metadata }, applyResult);
+                } catch (firstError) {
+                    if (firstError instanceof Error && firstError.message.startsWith('acp_rpc_error:') && this.alive) {
+                        await this.rpc('session/set_model', { sessionId: this.id, modelId: selected }, applyResult);
+                    } else {
+                        throw firstError;
+                    }
                 }
-            });
+            } else {
+                await this.rpc('session/set_model', { sessionId: this.id, modelId: selected,
+                    ...(metadata === undefined ? {} : { _meta: metadata }) }, applyResult);
+            }
             await this.bounded(this.callbacks.drain(), this.options.drainTimeoutMs ?? 5_000, 'acp_drain_timeout');
             this.assertAlive();
         } catch (error) { this.retire(this.error(error)); throw error; }
@@ -287,7 +311,8 @@ export class AcpSession {
             const request = active.request ?? await active.ready;
             if (!request) { this.assertAlive(); return; }
             await request.dispatched;
-            await this.connection.notify('session/cancel', { sessionId: this.id });
+            await this.connection.notify('session/cancel', { sessionId: this.id,
+                ...(this.options.cancelMeta === undefined ? {} : { _meta: this.options.cancelMeta }) });
             const result = acpRecord(await request.result);
             if (result['stopReason'] !== 'cancelled') throw new Error('acp_cancel_raced_completion');
             await this.drain(active);
@@ -307,7 +332,13 @@ export class AcpSession {
             if (active?.terminal) { this.retire(new Error('acp_request_after_terminal')); return; }
             this.callbacks.handle(frame); return;
         }
-        if (frame.method !== 'session/update') return; // unsupported extensions are metadata-only
+        if (frame.method !== 'session/update') {
+            if (this.options.onExtensionNotification) {
+                try { this.options.onExtensionNotification(frame.method, frame.params); }
+                catch { /* Extension notification observers cannot crash the session. */ }
+            }
+            return;
+        }
         const params = acpRecord(frame.params);
         if (this.id && params['sessionId'] !== this.id) throw new Error('acp_wrong_session');
         const update = acpRecord(params['update']);

@@ -673,7 +673,7 @@ export function registerSettingsRoutes(
         const host = query.get('host');
         if ([...query.keys()].some(key => key !== 'account' && key !== 'host')
             || query.getAll('account').length !== 1 || query.getAll('host').length !== 1
-            || !account || !/^u(?:0|[1-9][0-9]{0,8})$/.test(account) || !host) {
+            || !account || !/^u(?:0|[1-9][0-9]{0,8})(?::[A-Za-z0-9_-]{1,128})?$/.test(account) || !host) {
             fail(res, 400, 'invalid_context');
             return;
         }

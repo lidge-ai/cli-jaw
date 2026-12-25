@@ -1,8 +1,88 @@
 // Model/effort pre-validation prevents unsupported combinations from hanging.
 // The source of truth is model_catalog_json in $CODEX_HOME/config.toml.
 import fs from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { resolveHomePath } from '../core/path-expand.js';
 
 export type CatalogEfforts = Map<string, Set<string>>;
+
+export interface CodexModelsCacheEntry {
+    id: string;
+    efforts: string[];
+    defaultEffort?: string;
+}
+
+export interface CodexModelsCacheResult {
+    models: string[];
+    entries: CodexModelsCacheEntry[];
+    source: string;
+}
+
+export function readCodexModelsCache(
+    env: NodeJS.ProcessEnv = process.env,
+): CodexModelsCacheResult | null {
+    const rawHome = env['CODEX_HOME']?.trim();
+    const codexHome = rawHome ? resolveHomePath(rawHome) : join(homedir(), '.codex');
+    const cachePath = join(codexHome, 'models_cache.json');
+    let raw: string;
+    try {
+        raw = fs.readFileSync(cachePath, 'utf8');
+    } catch {
+        return null;
+    }
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as unknown;
+    } catch {
+        return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const modelsRaw = (parsed as { models?: unknown }).models;
+    if (!Array.isArray(modelsRaw)) return null;
+
+    const seen = new Set<string>();
+    const models: string[] = [];
+    const entries: CodexModelsCacheEntry[] = [];
+    for (const item of modelsRaw) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        const visibility = rec['visibility'];
+        if (visibility !== undefined && visibility !== null && visibility !== 'list') continue;
+        const slug = typeof rec['slug'] === 'string' ? rec['slug'].trim() : '';
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+
+        const efforts: string[] = [];
+        const seenEfforts = new Set<string>();
+        const levels = rec['supported_reasoning_levels'];
+        if (Array.isArray(levels)) {
+            for (const level of levels) {
+                if (!level || typeof level !== 'object' || Array.isArray(level)) continue;
+                const effortRaw = (level as Record<string, unknown>)['effort'];
+                const effort = typeof effortRaw === 'string' ? effortRaw.trim() : '';
+                if (!effort || seenEfforts.has(effort)) continue;
+                seenEfforts.add(effort);
+                efforts.push(effort);
+            }
+        }
+
+        const defaultRaw = rec['default_reasoning_level'];
+        const defaultEffort = typeof defaultRaw === 'string' && defaultRaw.trim()
+            ? defaultRaw.trim()
+            : undefined;
+
+        models.push(slug);
+        entries.push({
+            id: slug,
+            efforts,
+            ...(defaultEffort ? { defaultEffort } : {}),
+        });
+    }
+
+    if (models.length === 0) return null;
+    return { models, entries, source: 'codex-models-cache' };
+}
 
 export function resolveCatalogPath(env: NodeJS.ProcessEnv = process.env): string | null {
     const home = env['CODEX_HOME'] || null;

@@ -31,6 +31,9 @@ test('AGYM-001: keeps the label column, the form agy --model accepts alone', () 
     // A tier-less or effort-suffixed slug would need --effort, which cli-jaw never sends.
     assert.equal(inventory.models.some((m) => m.startsWith('gemini-')), false);
     assert.equal(inventory.slugs['Gemini 3.8 Flash (High)'], 'gemini-3.8-flash-high');
+    assert.equal(inventory.slugByLabel?.['Gemini 3.8 Flash (High)'], 'gemini-3.8-flash-high');
+    assert.equal(inventory.labelBySlug?.['gemini-3.8-flash-high'], 'Gemini 3.8 Flash (High)');
+    assert.equal(inventory.labelBySlug?.['claude-sonnet-4-6'], 'Claude Sonnet 4.6 (Thinking)');
     assert.equal(inventory.source, 'agy models');
 });
 

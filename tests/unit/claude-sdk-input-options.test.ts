@@ -241,3 +241,33 @@ test('thinking: on is adaptive with summaries, off is disabled, unset leaves the
     assert.equal(unset.settings, undefined);
     assert.throws(() => buildClaudeSdkOptions(prepared({ thinking: 'yes' as never })));
 });
+
+test('ultracode effort maps to wire xhigh plus settings.ultracode=true', () => {
+    const solo = buildClaudeSdkOptions(prepared({ model: 'claude-opus-5-6', effort: 'ultracode' }));
+    assert.equal(solo.effort, 'xhigh');
+    assert.deepEqual(solo.settings, { ultracode: true });
+
+    const merged = buildClaudeSdkOptions(prepared({
+        model: 'claude-opus-5-6', effort: 'ultracode', fastMode: true, thinking: true,
+    }));
+    assert.equal(merged.effort, 'xhigh');
+    assert.deepEqual(merged.thinking, { type: 'adaptive', display: 'summarized' });
+    assert.deepEqual(merged.settings, {
+        fastMode: true, ultracode: true, alwaysThinkingEnabled: true, showThinkingSummaries: true,
+    });
+});
+
+test('mandatory-thinking models never send thinking=disabled or alwaysThinkingEnabled=false', () => {
+    for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-haiku-5-5', 'opus', 'sonnet[1m]']) {
+        const opts = buildClaudeSdkOptions(prepared({ model, thinking: false }));
+        assert.equal(opts.thinking, undefined, `${model} must not disable thinking`);
+        assert.equal(opts.settings, undefined, `${model} must not emit alwaysThinkingEnabled=false`);
+
+        const withFast = buildClaudeSdkOptions(prepared({ model, thinking: false, fastMode: true, effort: 'ultracode' }));
+        assert.equal(withFast.thinking, undefined);
+        assert.deepEqual(withFast.settings, { fastMode: true, ultracode: true });
+    }
+    const legacy = buildClaudeSdkOptions(prepared({ model: 'claude-haiku-4-5', thinking: false }));
+    assert.deepEqual(legacy.thinking, { type: 'disabled' });
+    assert.deepEqual(legacy.settings, { alwaysThinkingEnabled: false, showThinkingSummaries: false });
+});

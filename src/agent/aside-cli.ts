@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
-import type { AsideSelection } from '../shared/aside-contract.js';
+import type { AsideSelection, AsideSpeed, AsideThinkingLevel } from '../shared/aside-contract.js';
 import { createTextStreamReader } from './stream-text.js';
 import { redactOutboundText } from '../messaging/redact.js';
 
@@ -14,7 +14,9 @@ export const ASIDE_PROBE_TIMEOUT_MS = 10_000;
 export const ASIDE_CLOSE_TIMEOUT_MS = 5_000;
 export const ASIDE_KILL_TIMEOUT_MS = 2_000;
 const HEADER_BYTES = 4096;
-const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const LEVELS: readonly AsideThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultrabrowse'];
+const SPEEDS: readonly AsideSpeed[] = ['default', 'standard', 'fast', 'ultrafast'];
+const ACCOUNT_SELECTOR_RE = /^u(?:0|[1-9][0-9]{0,8})(?::[A-Za-z0-9_-]{1,128})?$/;
 
 export class AsideTransportError extends Error {
     constructor(public readonly code: string) {
@@ -26,12 +28,13 @@ export function validateAsideSessionId(id: string): void {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new AsideTransportError('invalid_session');
 }
 export function validateAsideSelection(s: AsideSelection): void {
-    if (!/^u(?:0|[1-9][0-9]{0,8})$/.test(s.account) || s.host !== 'local'
+    if (!ACCOUNT_SELECTOR_RE.test(s.account) || s.host !== 'local'
         || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$/.test(s.provider)
         || !/^[a-zA-Z0-9][a-zA-Z0-9_./:+\[\]-]{0,255}$/.test(s.modelId)
         || s.modelId.split('/').some(p => !p || p === '.' || p === '..')
         || s.model !== `${s.provider}/${s.modelId}`
-        || (s.effort !== null && !LEVELS.includes(s.effort))) {
+        || (s.effort !== null && !LEVELS.includes(s.effort))
+        || (s.speed !== undefined && !SPEEDS.includes(s.speed))) {
         throw new AsideTransportError('invalid_selection');
     }
 }
@@ -49,6 +52,9 @@ export function buildAsideRunArgs(input: { selection: AsideSelection; permission
     const args = [...selectors(input.selection), '--model', input.selection.model, '--permission', input.permission];
     if (!['guard', 'full-access'].includes(input.permission) || !input.prompt.trim()) throw new AsideTransportError('invalid_input');
     if (input.selection.effort !== null) args.push('--effort', input.selection.effort);
+    if (input.selection.speed !== undefined && input.selection.speed !== 'standard') {
+        args.push('--speed', input.selection.speed);
+    }
     if (input.sessionId !== undefined) {
         validateAsideSessionId(input.sessionId);
         args.push('session', 'resume', input.sessionId);

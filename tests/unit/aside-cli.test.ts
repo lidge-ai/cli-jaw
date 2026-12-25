@@ -19,6 +19,20 @@ test('argv carries explicit selectors, qualified model and one literal prompt af
     assert.throws(() => buildAsideStopArgs(selection, '../other'));
     assert.throws(() => buildAsideRunArgs({ ...input, selection: { ...selection, host: 'remote' } as unknown as AsideSelection }));
 });
+
+test('argv supports u0:<PROFILE_ID>, ultrabrowse effort and --speed mapping', () => {
+    const profiled: AsideSelection = { ...selection, account: 'u0:work_profile-1', effort: 'ultrabrowse', speed: 'fast' };
+    assert.deepEqual(buildAsideRunArgs({ ...input, selection: profiled }), [
+        '--account', 'u0:work_profile-1', '--host', 'local', '--model', 'custom/family/model',
+        '--permission', 'guard', '--effort', 'ultrabrowse', '--speed', 'fast', 'exec', '--', input.prompt,
+    ]);
+    assert.ok(buildAsideRunArgs({ ...input, selection: { ...profiled, speed: 'ultrafast' } }).includes('--speed'));
+    assert.equal(buildAsideRunArgs({ ...input, selection: { ...profiled, speed: 'ultrafast' } }).includes('ultrafast'), true);
+    assert.equal(buildAsideRunArgs({ ...input, selection: { ...profiled, speed: 'default' } }).includes('default'), true);
+    assert.equal(buildAsideRunArgs({ ...input, selection: { ...profiled, speed: 'standard' } }).includes('--speed'), false);
+    assert.throws(() => buildAsideRunArgs({ ...input, selection: { ...profiled, account: 'u0:../bad' } }), /invalid_selection/);
+    assert.throws(() => buildAsideRunArgs({ ...input, selection: { ...profiled, speed: 'turbo' as AsideSelection['speed'] } }), /invalid_selection/);
+});
 test('header is first stderr line only, ANSI/chunk safe and seals before assistant-like text', () => {
     const header = createAsideHeaderReader();
     assert.equal(header('\x1b[2mcreated new sess'), null);

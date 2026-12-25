@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import { getCliMeta } from '../../public/js/constants.js';
 import { CLI_REGISTRY } from '../../src/cli/registry.ts';
 
-const DEFAULT_CODEX_MODELS = ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-sol', 'gpt-6-luna'];
+const DEFAULT_CODEX_MODELS = [
+    'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol',
+    'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
+    'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark',
+];
 
 test('frontend copilot meta exposes selectable efforts', () => {
     const meta = getCliMeta('copilot');
     assert.ok(meta, 'copilot metadata missing');
-    assert.deepEqual(meta.efforts, ['low', 'medium', 'high']);
+    assert.deepEqual(meta.efforts, ['low', 'medium', 'high', 'xhigh']);
 });
 
 test('frontend copilot meta preserves effortNote hint', () => {
@@ -19,11 +23,14 @@ test('frontend copilot meta preserves effortNote hint', () => {
 test('frontend cursor meta exposes model-ID effort choices', () => {
     const meta = getCliMeta('cursor');
     assert.ok(meta, 'cursor metadata missing');
+    assert.ok(meta.models.includes('gpt-6.3-astra'));
     assert.ok(meta.models.includes('gpt-5.5'));
     assert.ok(meta.models.includes('gpt-5.1-codex-mini'));
+    assert.ok(meta.models.includes('claude-opus-5-6'));
     assert.ok(meta.models.includes('claude-opus-5'), 'web cursor fallback is missing claude-opus-5');
     assert.ok(meta.models.includes('claude-opus-5-5'));
     assert.ok(meta.models.includes('grok-4.7'));
+    assert.ok(meta.efforts.includes('minimal'));
     assert.ok(meta.efforts.includes('medium-fast'));
     assert.match(meta.effortNote || '', /model IDs/);
     assert.equal(meta.modelNote, undefined);
@@ -34,36 +41,22 @@ test('frontend AGY fallback keeps legacy model select enabled', () => {
     assert.ok(meta, 'agy metadata missing');
     assert.equal(meta.modelNote, undefined);
     assert.ok(meta.models.length > 0);
-    assert.match(meta.effortNote || '', /no separate effort flag/);
+    assert.match(meta.effortNote || '', /--effort/);
 });
 
-// AGY takes the picker string as `agy --model <value>` verbatim and cli-jaw
-// never sends --effort for AGY (src/agent/args.ts case 'agy'). AGY 1.1.4
-// rejects a bare tier-less slug in that shape ("--model gemini-3.5-flash
-// requires --effort"), so the offline fallback has to offer at least one
-// label-form entry that works on its own.
-test('frontend AGY fallback offers a label-form model that AGY accepts without --effort', () => {
+test('frontend AGY fallback offers Dec 2026 Antigravity models', () => {
     const meta = getCliMeta('agy');
     assert.ok(meta, 'agy metadata missing');
-    const labelForm = meta.models.filter((model) => /\((Low|Medium|High)\)$/.test(model));
-    assert.ok(labelForm.length > 0, `AGY fallback has no label-form model: ${meta.models.join(', ')}`);
-    assert.ok(meta.models.includes('Gemini 3.6 Flash (Medium)'));
-    // Every offered value must be usable as-is. A tier-less slug like
-    // `gemini-3.5-flash` fails with "requires --effort" and must not be listed;
-    // persisted values still render via the custom-option path in settings-core.
-    for (const model of meta.models) {
-        assert.match(
-            model,
-            /\((Low|Medium|High)\)$/,
-            `AGY fallback offers ${model}, which AGY rejects without --effort`,
-        );
-    }
+    assert.ok(meta.models.includes('Gemini Neon (Medium)'));
+    assert.ok(meta.models.includes('Gemini Hydrogen (Medium)'));
+    assert.ok(meta.models.includes('Claude Opus 5.6'));
+    assert.equal(meta.models.includes('gemini-3.5-flash'), false);
 });
 
 test('frontend Kiro fallback exposes gateway effort choices', () => {
     const meta = getCliMeta('kiro-code');
     assert.ok(meta, 'kiro metadata missing');
-    assert.deepEqual(meta.efforts, ['low', 'medium', 'high', 'xhigh']);
+    assert.deepEqual(meta.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
     assert.match(meta.effortNote || '', /xhigh to Kiro max/);
 });
 

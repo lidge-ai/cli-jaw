@@ -81,3 +81,24 @@ test('resume classifier preserves kiro exit 0 with normal assistant body', () =>
     );
     assert.equal(invalid, false);
 });
+
+test('resume classifier invalidates Copilot lost-session delivery and lock-timeout markers', () => {
+    assert.equal(
+        shouldInvalidateResumeSession(
+            'copilot',
+            1,
+            'session event delivery failed: session not found: sess_abc123',
+            '',
+        ),
+        true,
+    );
+    assert.equal(
+        shouldInvalidateResumeSession(
+            'copilot',
+            1,
+            'session lock unavailable during is_session_generation_current: acquisition timed out',
+            '',
+        ),
+        true,
+    );
+});

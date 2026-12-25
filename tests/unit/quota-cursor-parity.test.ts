@@ -167,8 +167,12 @@ test('Cursor native quota, credential precedence and cookie compatibility', asyn
                 response = () => Response.json({ individualUsage: { plan: { totalPercentUsed: 7 } } });
                 const result = await fetchCursorUsage('fixture-cursor');
                 assert.equal(result.quotaSource, 'cursor-dashboard-unofficial-api');
-                assert.deepEqual(calls.map(call => call.url), ['https://cursor.com/api/usage-summary']);
-                assert.equal(new Headers(calls[0]?.init?.headers).get('authorization'), null);
+                assert.deepEqual(calls.map(call => call.url), [
+                    'https://api2.cursor.sh/auth/exchange_user_api_key',
+                    'https://cursor.com/api/usage-summary',
+                ]);
+                assert.equal(new Headers(calls[0]?.init?.headers).get('authorization'), 'Bearer fixture-api-override');
+                assert.equal(new Headers(calls[1]?.init?.headers).get('authorization'), null);
                 assert.equal(storageReads, 0);
                 assert.equal(keychainCalls, beforeKeychain);
             } finally {
@@ -340,13 +344,15 @@ test('Cursor native quota, credential precedence and cookie compatibility', asyn
             const before = keychainCalls;
             calls.length = 0;
             try {
+                response = () => new Response('', { status: 401 });
                 const result = await fetchCursorUsage('fixture-cursor');
                 assert.equal(result.authenticated, true);
                 assert.equal(result.quotaCapable, false);
                 assert.deepEqual(result.windows, []);
-                assert.equal(calls.length, 0);
+                assert.deepEqual(calls.map(call => call.url), ['https://api2.cursor.sh/auth/exchange_user_api_key']);
                 assert.equal(reads.some(file => file.endsWith('auth.json')), false);
                 assert.equal(keychainCalls, before);
+                calls.length = 0;
                 delete process.env['CURSOR_API_KEY'];
                 process.env['AGENT_CLI_CREDENTIAL_STORE'] = 'memory';
                 cliAuthenticated = false;
@@ -390,6 +396,7 @@ test('Cursor native quota, credential precedence and cookie compatibility', asyn
         }
         await t.test('native secondary-only zero stops fallback and rereads file token on the next call', async () => {
             delete process.env['CURSOR_AUTH_TOKEN'];
+            delete process.env['CURSOR_API_KEY'];
             process.env['AGENT_CLI_CREDENTIAL_STORE'] = 'file';
             let token = 'file-generation-one';
             const fileMock = t.mock.method(fs, 'readFileSync', (() => JSON.stringify({ accessToken: token })) as typeof fs.readFileSync);
@@ -403,6 +410,52 @@ test('Cursor native quota, credential precedence and cookie compatibility', asyn
                 assert.deepEqual(calls.map(c => new Headers(c.init?.headers).get('authorization')),
                     ['Bearer file-generation-one', 'Bearer file-generation-two']);
             } finally { fileMock.mock.restore(); process.env['AGENT_CLI_CREDENTIAL_STORE'] = 'memory'; }
+        });
+        await t.test('CURSOR_BACKEND_URL validation, x-cursor-client-type header, and CURSOR_API_KEY exchange', async () => {
+            const { resolveCursorBackendUrl, readCursorStatus } = await import('../../src/routes/quota-cursor-dashboard.ts');
+            assert.equal(resolveCursorBackendUrl(undefined), 'https://api2.cursor.sh');
+            assert.equal(resolveCursorBackendUrl('https://cursor.internal.test/'), 'https://cursor.internal.test');
+            assert.equal(resolveCursorBackendUrl('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787');
+            assert.equal(resolveCursorBackendUrl('http://localhost:9000'), 'http://localhost:9000');
+            assert.equal(resolveCursorBackendUrl('http://evil.example.com'), null);
+            assert.equal(resolveCursorBackendUrl('https://user:pass@api2.cursor.sh'), null);
+            assert.equal(resolveCursorBackendUrl('https://api2.cursor.sh?x=1'), null);
+            assert.equal(resolveCursorBackendUrl('https://api2.cursor.sh#frag'), null);
+
+            assert.equal(await readCursorStatus('/Users/test/.grok/bin/agent-host'), null);
+
+            const oldBackend = process.env['CURSOR_BACKEND_URL'];
+            delete process.env['CURSOR_AUTH_TOKEN'];
+            delete process.env['CURSOR_SESSION_TOKEN'];
+            process.env['CURSOR_API_KEY'] = 'fixture-exchange-key';
+            process.env['CURSOR_BACKEND_URL'] = 'https://cursor.custom.test/';
+            process.env['AGENT_CLI_CREDENTIAL_STORE'] = 'memory';
+            calls.length = 0;
+            response = () => {
+                const url = calls.at(-1)?.url ?? '';
+                if (url.endsWith('/auth/exchange_user_api_key')) {
+                    return Response.json({ accessToken: 'exchanged-bearer-token' });
+                }
+                return Response.json({ planUsage: { totalPercentUsed: 33 } });
+            };
+            try {
+                const result = await fetchCursorUsage('fixture-cursor');
+                assert.equal(result.quotaCapable, true);
+                assert.equal(result.quotaSource, 'cursor:period-usage');
+                assert.deepEqual(calls.map(c => c.url), [
+                    'https://cursor.custom.test/auth/exchange_user_api_key',
+                    'https://cursor.custom.test/aiserver.v1.DashboardService/GetCurrentPeriodUsage',
+                ]);
+                const usageHeaders = new Headers(calls[1]?.init?.headers);
+                assert.equal(usageHeaders.get('authorization'), 'Bearer exchanged-bearer-token');
+                assert.equal(usageHeaders.get('x-cursor-client-type'), 'cli');
+                assert.equal(usageHeaders.get('connect-protocol-version'), '1');
+            } finally {
+                if (oldBackend === undefined) delete process.env['CURSOR_BACKEND_URL'];
+                else process.env['CURSOR_BACKEND_URL'] = oldBackend;
+                delete process.env['CURSOR_API_KEY'];
+                process.env['CURSOR_SESSION_TOKEN'] = 'fixture-cookie';
+            }
         });
     } finally {
         globalThis.fetch = originalFetch;

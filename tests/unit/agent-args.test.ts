@@ -298,10 +298,11 @@ test('AG-012e: grok fresh sessions use headless prompt + streaming-json', () => 
     assert.ok(args.includes('bypassPermissions'));
 });
 
-test('AG-012f: grok never receives effort or system prompt flags', () => {
+test('AG-012f: grok forwards --reasoning-effort and never receives system prompt flags', () => {
     const args = buildArgs('grok', 'grok-build', 'max', 'hi', 'system ignored', 'auto');
     assert.ok(!args.includes('--effort'));
-    assert.ok(!args.includes('--reasoning-effort'));
+    const idx = args.indexOf('--reasoning-effort');
+    assert.ok(idx >= 0 && args[idx + 1] === 'max');
     assert.ok(!args.includes('--rules'));
     assert.ok(!args.includes('--system-prompt-override'));
     assert.ok(!args.includes('--append-system-prompt'));
@@ -333,7 +334,7 @@ test('AG-015: codex resume includes session id', () => {
     assert.ok(args.includes('resume'));
 });
 
-test('AG-016b: grok resume uses --resume and still omits effort/system prompt flags', () => {
+test('AG-016b: grok resume uses --resume, forwards --reasoning-effort, and omits system prompt flags', () => {
     const args = buildResumeArgs('grok', 'grok-build', 'max', 'grok-session-1', 'continue', 'auto', {
         sysPrompt: 'system ignored',
     });
@@ -344,7 +345,8 @@ test('AG-016b: grok resume uses --resume and still omits effort/system prompt fl
     assert.ok(args.includes('--output-format'));
     assert.ok(args.includes('streaming-json'));
     assert.ok(!args.includes('--effort'));
-    assert.ok(!args.includes('--reasoning-effort'));
+    const idx = args.indexOf('--reasoning-effort');
+    assert.ok(idx >= 0 && args[idx + 1] === 'max');
     assert.ok(!args.includes('--rules'));
     assert.ok(!args.includes('--system-prompt-override'));
     assert.ok(!args.includes('--append-system-prompt'));

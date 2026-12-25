@@ -6,6 +6,7 @@ import type { CodeLiveSettings, CodeProvider } from '../provider.js';
 import type { CodePermissionMode } from '../wire.js';
 import { CodeStoreError } from '../store.js';
 import { claudeModelGateMessage } from '../../cli/claude-default-model-boot.js';
+import { normalizeClaudeSdkEffort } from '../../cli/claude-models.js';
 import { admitCodeOpen, captureCodeContext, CODE_PROMPT_TIMEOUT_MS, type CodeProviderDependencies } from './acp.js';
 import { forkClaudeHistory } from './claude-history.js';
 
@@ -14,7 +15,9 @@ const HISTORY_ENVIRONMENT = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_PROJECT_DIR_NAME'
 
 function claudeEffort(value: string | null): PreparedClaudeOptions['effort'] {
     if (value === null) return undefined;
-    if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') return value;
+    if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max' || value === 'ultracode') {
+        return value;
+    }
     throw new Error('code_provider_effort_unsupported');
 }
 
@@ -129,7 +132,10 @@ export function createClaudeCodeProvider(dependencies: CodeProviderDependencies,
                         }
                         const refusal = claudeModelGateMessage(dependencies.binary(), next.model);
                         if (refusal) throw new Error(refusal);
-                        const tuple = (value: CodeLiveSettings) => ({ model: value.model, effort: claudeEffort(value.effort) ?? null });
+                        const tuple = (value: CodeLiveSettings) => {
+                            const effort = claudeEffort(value.effort);
+                            return { model: value.model, effort: normalizeClaudeSdkEffort(effort).effort ?? null };
+                        };
                         return runtime.reconfigure(tuple(next), tuple(previous));
                     },
                     get alive() { return !closing && runtime.alive; },

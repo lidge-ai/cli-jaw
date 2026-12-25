@@ -246,3 +246,31 @@ test('unscoped protocol error uses the host channel exactly once', async () => {
     }));
     assert.deepEqual(seen, { host: 1, lane: 0 });
 });
+
+test('codex 0.179.0 realtime item completed and sample/search notifications route without unrouted noise', async () => {
+    const client = await readyClient({ unknownNotificationPolicy: 'diagnostic-only' });
+    const laneMethods: string[] = [];
+    const hostMethods: string[] = [];
+    const unrouted: unknown[] = [];
+    client.on('notification:scope-a', (method: string) => { laneMethods.push(method); });
+    client.on('host-notification', (method: string) => { hostMethods.push(method); });
+    client.on('unrouted-notification', (entry: unknown) => { unrouted.push(entry); });
+
+    client['handleLine'](JSON.stringify({
+        method: 'thread/realtime/item/completed',
+        params: { threadId: 'thread-a', item: { id: 'rt-1' } },
+    }));
+    client['handleLine'](JSON.stringify({
+        method: 'thread/sample/textDelta',
+        params: { requestId: 7, delta: 'provisional' },
+    }));
+    client['handleLine'](JSON.stringify({
+        method: 'thread/search/partial',
+        params: { requestId: 'req-search-1', data: [] },
+    }));
+
+    assert.deepEqual(laneMethods, ['thread/realtime/item/completed']);
+    assert.deepEqual(hostMethods, ['thread/sample/textDelta', 'thread/search/partial']);
+    assert.deepEqual(unrouted, []);
+    client.cleanup();
+});

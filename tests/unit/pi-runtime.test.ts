@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     buildPiModelsConfig,
+    DEFAULT_PI_PROFILE,
+    DEFAULT_PI_SETTINGS,
     discoverPiProfileModels,
     normalizePiEndpoint,
     normalizePiProfile,
@@ -56,8 +58,42 @@ test('Pi models.json config includes provider profile and selected model', () =>
     });
     const config = buildPiModelsConfig({ defaultProfileId: 'progrok', profiles: [profile] });
     const provider = ((config.providers as Record<string, unknown>).progrok as Record<string, unknown>);
-    assert.deepEqual((provider.models as Array<Record<string, unknown>>).map((entry) => entry.id), ['grok-4.3']);
+    const models = provider.models as Array<Record<string, unknown>>;
+    assert.deepEqual(models.map((entry) => entry.id), ['grok-4.3']);
+    assert.equal(models[0]?.maxTokens, 65536);
+    assert.deepEqual(models[0]?.input, ['text', 'image']);
     assert.equal(provider.api, 'openai-completions');
+    assert.ok(DEFAULT_PI_SETTINGS.discoveredModels?.[DEFAULT_PI_PROFILE.id]?.includes('grok-4.7'));
+});
+
+test('Pi RPC parser recognizes agent_error, auto_retry_*, and compaction_* records', () => {
+    assert.deepEqual(parsePiRpcRecord({ type: 'agent_error', error: 'model overloaded', sessionId: 's2' }), {
+        error: 'model overloaded',
+        sessionId: 's2',
+    });
+    assert.deepEqual(parsePiRpcRecord({ type: 'agent_error', errorMessage: 'quota exceeded' }), {
+        error: 'quota exceeded',
+    });
+    assert.deepEqual(parsePiRpcRecord({
+        type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: '429',
+    }), {
+        retry: { phase: 'start', attempt: 1, maxAttempts: 3, delayMs: 1000, error: '429' },
+    });
+    assert.deepEqual(parsePiRpcRecord({
+        type: 'auto_retry_end', attempt: 2, success: false, finalError: 'still failing',
+    }), {
+        retry: { phase: 'end', attempt: 2, success: false, error: 'still failing' },
+    });
+    assert.deepEqual(parsePiRpcRecord({ type: 'compaction_start' }), {
+        compaction: { phase: 'start' },
+    });
+    assert.deepEqual(parsePiRpcRecord({
+        type: 'compaction_end',
+        aborted: false,
+        result: { tokensBefore: 90000, estimatedTokensAfter: 25000, summary: 'trimmed' },
+    }), {
+        compaction: { phase: 'end', aborted: false, tokensBefore: 90000, tokensAfter: 25000, summary: 'trimmed' },
+    });
 });
 
 test('Pi offline model list parser extracts models for the selected provider', () => {

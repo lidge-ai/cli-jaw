@@ -208,7 +208,7 @@ export const DEFAULT_PI_SETTINGS: PiSettings = {
     defaultProfileId: DEFAULT_PI_PROFILE.id,
     profiles: [DEFAULT_PI_PROFILE],
     discoveredModels: {
-        [DEFAULT_PI_PROFILE.id]: ['grok-composer-2.5-fast', 'grok-4.6', 'grok-4.5', 'grok-4.3'],
+        [DEFAULT_PI_PROFILE.id]: ['grok-composer-2.5-fast', 'grok-4.7', 'grok-4.6', 'grok-4.5', 'grok-4.3'],
     },
 };
 
@@ -335,9 +335,9 @@ export function buildPiModelsConfig(pi: PiSettings, effort = ''): Record<string,
                 id: modelId,
                 name: modelId,
                 reasoning: profile.reasoning !== false,
-                input: ['text'],
+                input: ['text', 'image'],
                 contextWindow: modelId.includes('composer') ? 128000 : 1000000,
-                maxTokens: 4096,
+                maxTokens: 65536,
                 ...(effort ? { defaultReasoningEffort: effort } : {}),
             })),
         };
@@ -590,7 +590,32 @@ function extractAssistantMessagesText(value: unknown): string {
         .join('');
 }
 
-export function parsePiRpcRecord(record: unknown): { done?: boolean; text?: string; thinking?: string; sessionId?: string; tool?: { label: string; status?: string; detail?: string } } {
+export interface ParsedPiRpcRecord {
+    done?: boolean;
+    text?: string;
+    thinking?: string;
+    sessionId?: string;
+    tool?: { label: string; status?: string; detail?: string };
+    error?: string;
+    retry?: {
+        phase: 'start' | 'end';
+        attempt?: number;
+        maxAttempts?: number;
+        delayMs?: number;
+        success?: boolean;
+        error?: string;
+    };
+    compaction?: {
+        phase: 'start' | 'end';
+        aborted?: boolean;
+        tokensBefore?: number;
+        tokensAfter?: number;
+        summary?: string;
+        error?: string;
+    };
+}
+
+export function parsePiRpcRecord(record: unknown): ParsedPiRpcRecord {
     if (!record || typeof record !== 'object') return {};
     const obj = record as Record<string, unknown>;
     const type = typeof obj['type'] === 'string' ? obj['type'] : '';
@@ -620,6 +645,63 @@ export function parsePiRpcRecord(record: unknown): { done?: boolean; text?: stri
         const sid = extractPiSessionId(obj);
         const base = sid ? { done: true, sessionId: sid } : { done: true };
         return finalText ? { ...base, text: finalText } : base;
+    }
+
+    if (type === 'agent_error') {
+        const rawErr = obj['error'];
+        const errMsg = trimString(rawErr)
+            || trimString(obj['message'])
+            || trimString(obj['errorMessage'])
+            || (rawErr && typeof rawErr === 'object' && !Array.isArray(rawErr)
+                ? trimString((rawErr as Record<string, unknown>)['message'])
+                : '')
+            || 'Pi agent error';
+        const sid = extractPiSessionId(obj);
+        return sid ? { error: errMsg, sessionId: sid } : { error: errMsg };
+    }
+
+    if (type === 'auto_retry_start') {
+        const retry: NonNullable<ParsedPiRpcRecord['retry']> = { phase: 'start' };
+        if (typeof obj['attempt'] === 'number' && Number.isFinite(obj['attempt'])) retry.attempt = obj['attempt'];
+        if (typeof obj['maxAttempts'] === 'number' && Number.isFinite(obj['maxAttempts'])) retry.maxAttempts = obj['maxAttempts'];
+        if (typeof obj['delayMs'] === 'number' && Number.isFinite(obj['delayMs'])) retry.delayMs = obj['delayMs'];
+        const errMsg = trimString(obj['errorMessage'] || obj['error'] || obj['message']);
+        if (errMsg) retry.error = errMsg;
+        return { retry };
+    }
+
+    if (type === 'auto_retry_end') {
+        const retry: NonNullable<ParsedPiRpcRecord['retry']> = { phase: 'end' };
+        if (typeof obj['attempt'] === 'number' && Number.isFinite(obj['attempt'])) retry.attempt = obj['attempt'];
+        if (typeof obj['success'] === 'boolean') retry.success = obj['success'];
+        const errMsg = trimString(obj['finalError'] || obj['errorMessage'] || obj['error']);
+        if (errMsg) retry.error = errMsg;
+        return { retry };
+    }
+
+    if (type === 'compaction_start') {
+        return { compaction: { phase: 'start' } };
+    }
+
+    if (type === 'compaction_end') {
+        const compaction: NonNullable<ParsedPiRpcRecord['compaction']> = { phase: 'end' };
+        if (typeof obj['aborted'] === 'boolean') compaction.aborted = obj['aborted'];
+        const resObj = obj['result'] && typeof obj['result'] === 'object' && !Array.isArray(obj['result'])
+            ? obj['result'] as Record<string, unknown>
+            : null;
+        if (resObj) {
+            if (typeof resObj['tokensBefore'] === 'number' && Number.isFinite(resObj['tokensBefore'])) {
+                compaction.tokensBefore = resObj['tokensBefore'];
+            }
+            if (typeof resObj['estimatedTokensAfter'] === 'number' && Number.isFinite(resObj['estimatedTokensAfter'])) {
+                compaction.tokensAfter = resObj['estimatedTokensAfter'];
+            }
+            const summary = trimString(resObj['summary']);
+            if (summary) compaction.summary = summary;
+        }
+        const errMsg = trimString(obj['errorMessage'] || obj['error']);
+        if (errMsg) compaction.error = errMsg;
+        return { compaction };
     }
 
     if (type === 'tool_execution_end') {
@@ -988,7 +1070,10 @@ export function spawnPersistentPiRpc(profile: PiProfile, pi: PiSettings, options
             if (abortWait) return Promise.reject(new Error('pi rpc abort already active'));
             return new Promise((resolve, reject) => {
                 let id: number;
-                try { id = write('abort'); }
+                try {
+                    id = write('abort');
+                    try { write('clear_queue'); } catch { /* best-effort queue clear after abort */ }
+                }
                 catch (error) { reject(error as Error); return; }
                 const timer = setTimeout(() => {
                     if (!abortWait || abortWait.id !== id) return;

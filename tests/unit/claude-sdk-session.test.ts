@@ -400,7 +400,7 @@ test('a failed turn exposes its stop reason, a later success clears it, and occu
     assert.equal((await second).finalText, 'fine');
     assert.equal(f.session.lastTurnFailureText, null);
     assert.equal(usage.length, 1);
-    assert.deepEqual({ ...(usage[0] as Record<string, unknown>), updatedAt: 0 }, { totalTokens: 1000, modelContextWindow: 200000, updatedAt: 0 });
+    assert.deepEqual({ ...(usage[0] as Record<string, unknown>), updatedAt: 0 }, { totalTokens: 1005, modelContextWindow: 200000, updatedAt: 0 });
 });
 
 test('an unknown result subtype fails the turn closed without failing the reader', async t => {

@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCursorModelList, splitCursorModelId } from '../../src/agent/cursor-model-inventory.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fetchCursorModelInventory, parseCursorModelList, splitCursorModelId } from '../../src/agent/cursor-model-inventory.ts';
 import { parseGrokModelList } from '../../src/agent/grok-models.ts';
 
 // Shaped after real `cursor-agent --list-models` output.
@@ -127,4 +130,53 @@ test('CI-017: -thinking is part of the base, not a rung', () => {
         splitCursorModelId('claude-opus-5-thinking-xhigh'),
         { base: 'claude-opus-5-thinking', effort: 'xhigh' },
     );
+});
+
+test('CI-018: splits minimal and minimal-fast effort suffixes', () => {
+    assert.deepEqual(
+        splitCursorModelId('gemini-3.6-flash-minimal'),
+        { base: 'gemini-3.6-flash', effort: 'minimal' },
+    );
+    assert.deepEqual(
+        splitCursorModelId('gemini-4-neon-minimal-fast'),
+        { base: 'gemini-4-neon', effort: 'minimal-fast' },
+    );
+});
+
+test('CI-019: captures (default) and (current) markers in parseCursorModelList', () => {
+    const withDefault = parseCursorModelList(CURSOR_OUTPUT)!;
+    assert.equal(withDefault.defaultModel, 'auto');
+
+    const withBoth = parseCursorModelList([
+        'Available models',
+        'gpt-6.3-astra - GPT 6.3 Astra (current)',
+        'claude-opus-5-6 - Claude Opus 5.6 (default)',
+    ].join('\n'))!;
+    assert.equal(withBoth.defaultModel, 'claude-opus-5-6');
+
+    const withCurrentOnly = parseCursorModelList([
+        'Available models',
+        'gpt-6.3-astra - GPT 6.3 Astra (current)',
+        'claude-opus-5-6 - Claude Opus 5.6',
+    ].join('\n'))!;
+    assert.equal(withCurrentOnly.defaultModel, 'gpt-6.3-astra');
+});
+
+test('CI-020: fetchCursorModelInventory bails out cleanly for unified Grok binary or Grok output', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jaw-cursor-grok-guard-'));
+    try {
+        const grokDir = path.join(dir, '.grok', 'bin');
+        fs.mkdirSync(grokDir, { recursive: true });
+        const grokBin = path.join(grokDir, 'agent-host');
+        fs.writeFileSync(grokBin, '#!/bin/sh\necho "auto - Auto (default)"\n', { mode: 0o755 });
+        const symlinkPath = path.join(dir, 'cursor-agent');
+        fs.symlinkSync(grokBin, symlinkPath);
+        assert.equal(await fetchCursorModelInventory(symlinkPath), null);
+
+        const disguised = path.join(dir, 'fake-cursor');
+        fs.writeFileSync(disguised, '#!/bin/sh\necho "grok 2.0.15 [unified]"\n', { mode: 0o755 });
+        assert.equal(await fetchCursorModelInventory(disguised), null);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });

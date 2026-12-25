@@ -112,7 +112,7 @@ test('load waits for an actual reply and never sends replay into a live consumer
 test('unsupported protocol/auth/load retire without a prompt', { timeout: 5000 }, async t => {
     for (const mode of ['version', 'auth', 'load'] as const) {
         const f = sessionFixture(t);
-        f.onInitialize(message => f.reply(message['id'], { protocolVersion: mode === 'version' ? 2 : 1,
+        f.onInitialize(message => f.reply(message['id'], { protocolVersion: mode === 'version' ? 0 : 1,
             authMethods: mode === 'auth' ? [] : [{ id: 'cursor_login' }], agentCapabilities: { loadSession: mode !== 'load' } }));
         await assert.rejects(f.session.start({ cwd: process.cwd(), authMethodId: 'cursor_login', resumeSessionId: 'native-session' }),
             /acp_(protocol_unsupported|auth_method_unavailable|resume_unsupported)/);

@@ -16,6 +16,10 @@ export interface AgyModelInventory {
     models: string[];
     /** Label → effort-suffixed slug, kept for diagnostics. */
     slugs: Record<string, string>;
+    /** Label → slug map (mirrors `slugs`) so callers can tell baked tier labels from base slugs. */
+    slugByLabel?: Record<string, string>;
+    /** Slug → label reverse map so callers can tell whether a value is a base/effort slug vs baked label. */
+    labelBySlug?: Record<string, string>;
     source: string;
 }
 
@@ -35,6 +39,8 @@ export interface AgyModelInventory {
 export function parseAgyModelList(stdout: string): AgyModelInventory | null {
     const models: string[] = [];
     const slugs: Record<string, string> = {};
+    const slugByLabel: Record<string, string> = {};
+    const labelBySlug: Record<string, string> = {};
     const seen = new Set<string>();
 
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -47,10 +53,14 @@ export function parseAgyModelList(stdout: string): AgyModelInventory | null {
         seen.add(label);
         models.push(label);
         slugs[label] = slug;
+        slugByLabel[label] = slug;
+        if (!(slug in labelBySlug)) {
+            labelBySlug[slug] = label;
+        }
     }
 
     if (models.length === 0) return null;
-    return { models, slugs, source: 'agy models' };
+    return { models, slugs, slugByLabel, labelBySlug, source: 'agy models' };
 }
 
 /** Run the CLI and parse its listing. Any failure answers null. */

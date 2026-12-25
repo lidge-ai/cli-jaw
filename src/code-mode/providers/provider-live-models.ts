@@ -86,7 +86,13 @@ async function probe(id: LiveCatalogProviderId): Promise<ProviderLiveModels | nu
     }
     const inventory = await fetchGrokModelInventory();
     return inventory && inventory.models.length > 0
-        ? { models: inventory.models, source: inventory.source }
+        ? {
+            models: inventory.models,
+            ...(inventory.effortsByModel && Object.keys(inventory.effortsByModel).length > 0
+                ? { effortsByModel: inventory.effortsByModel }
+                : {}),
+            source: inventory.source,
+        }
         : null;
 }
 

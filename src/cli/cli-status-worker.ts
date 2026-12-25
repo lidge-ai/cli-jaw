@@ -251,8 +251,31 @@ async function probeCodexApp(binary: string): Promise<CapabilityResult> {
 
 async function authForCli(cli: string, path: string | null, _detected: Record<string, { available?: boolean }>): Promise<AuthResult> {
     switch (cli) {
-        case 'aside': return { authenticated: null, source: 'selected account authentication is unverified' };
-        case 'agy': return { authenticated: true, source: 'installed; auth checked by agy at run time' };
+        case 'aside': {
+            if (!path) return { authenticated: null, source: 'selected account authentication is unverified' };
+            const result = await runCommand(path, ['account', 'status'], 5_000);
+            if (result.timedOut || result.code === null) {
+                return { authenticated: null, source: 'selected account authentication is unverified' };
+            }
+            if (/signed out|not signed in|not logged in/i.test(result.output)) {
+                return { authenticated: false, source: 'aside account status' };
+            }
+            if (result.code === 0 && /signed in|logged in|@/i.test(result.output)) {
+                return { authenticated: true, source: 'aside account status' };
+            }
+            return { authenticated: null, source: 'selected account authentication is unverified' };
+        }
+        case 'agy': {
+            const result = await runCommand(path || 'agy', ['login', '--status'], 5_000);
+            if (result.timedOut || result.code === null) {
+                return { authenticated: true, source: 'installed; auth checked by agy at run time' };
+            }
+            if (/not signed in|not logged in/i.test(result.output)) {
+                return { authenticated: false, source: 'agy login --status' };
+            }
+            const authenticated = result.code === 0;
+            return { authenticated, source: authenticated ? 'agy login --status' : 'none' };
+        }
         case 'pi': return { authenticated: true, source: 'profile auth validated at registration' };
         case 'claude': {
             const creds = readClaudeCreds();
@@ -275,8 +298,11 @@ async function authForCli(cli: string, path: string | null, _detected: Record<st
             return { authenticated, source: authenticated ? 'kiro-cli whoami' : 'none' };
         }
         case 'grok': {
+            if (process.env['XAI_API_KEY']?.trim()) return { authenticated: true, source: 'XAI_API_KEY' };
             const result = await runCommand(path || 'grok', ['models'], 5_000);
-            const authenticated = result.code === 0 && /grok-build|Available models/.test(result.output);
+            const explicitOut = /not authenticated|not logged in/i.test(result.output);
+            const authenticated = result.code === 0 && !explicitOut
+                && (/you are logged in/i.test(result.output) || /grok-build|Available models/.test(result.output));
             return { authenticated, source: authenticated ? 'grok models' : 'none' };
         }
         case 'copilot': {

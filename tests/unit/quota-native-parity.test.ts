@@ -177,7 +177,7 @@ test('N15: native fetch options, account metadata, decimals and raw compatibilit
     const cHeaders = new Headers(mocked.mock.calls[0]!.arguments[1]?.headers);
     assert.equal(cHeaders.get('accept'), 'application/json, text/plain, */*');
     assert.equal(cHeaders.get('content-type'), 'application/json');
-    assert.equal(cHeaders.get('user-agent'), 'claude-cli/2.1.63 (external, cli)');
+    assert.equal(cHeaders.get('user-agent'), 'claude-cli/2.1.357 (external, cli)');
     assert.equal(cHeaders.get('anthropic-beta'), 'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05');
     assert.equal(new Headers(mocked.mock.calls[1]!.arguments[1]?.headers).get('chatgpt-account-id'), 'fixture-account');
     assert.ok(!JSON.stringify([c, x]).includes(token));
@@ -345,4 +345,105 @@ test('N23: completed Claude cache retains at most sixteen identities', async t =
     const retained = await fetchClaudeUsage({ token: 'fixture-native-n23-16' });
     assert.ok(retained && 'cached' in retained && retained.cached);
     assert.equal(mocked.mock.callCount(), 19);
+});
+
+test('N25: Codex 0.179.0 individual_limit suppresses unlimited and emits finite spend cap', () => {
+    // Unlimited must be suppressed completely even when remainingPercent is 100.
+    assert.equal(codex({
+        individual_limit: { limit: 'unlimited', remaining_percent: 100, resets_at: 2_000_000_000 },
+    }), null);
+    assert.deepEqual(codex({
+        ...wham(window(20, 18000)),
+        individualLimit: { limit: ' Unlimited ', remainingPercent: 100, resetsAt: 2_000_000_000, unit: 'usd' },
+    }), { windows: [bar('5-hour', 20)] });
+
+    // Finite numeric/decimal limit emits Monthly credit limit window.
+    assert.deepEqual(codex({
+        ...wham(window(15, 18000)),
+        individualLimit: { limit: '100.00', remainingPercent: 72.5, resetsAt: 2_000_000_000, unit: 'usd' },
+    }), {
+        windows: [
+            bar('5-hour', 15),
+            bar('Monthly credit limit', 27.5, '2033-05-18T03:33:20.000Z'),
+        ],
+    });
+    assert.deepEqual(codex({
+        individual_limit: { limit: 50, used_percent: 40, resets_at: 2_000_000_000 },
+    }), {
+        windows: [bar('Monthly credit limit', 40, '2033-05-18T03:33:20.000Z')],
+    });
+});
+
+test('N26: Codex preserves ordinary_usage_allowed, credits, and next reset credit metadata', () => {
+    const parsed = codex({
+        ...wham(window(100, 18000)),
+        ordinary_usage_allowed: true,
+        credits: { has_credits: true, unlimited: false, balance: ' 12.50 ' },
+        rate_limit_reset_credits: {
+            available_count: 3,
+            credits: [
+                { id: 'never', status: 'available' },
+                { id: 'late', status: 'available', expires_at: 1_900_900_000 },
+                { id: 'soon', status: 'available', expires_at: 1_900_100_000 },
+                { id: 'used', status: 'redeemed', expires_at: 1_900_000_001 },
+            ],
+        },
+    });
+    assert.deepEqual(parsed, {
+        windows: [bar('5-hour', 100)],
+        resetCredits: 3,
+        nextExpiresAt: new Date(1_900_100_000 * 1000).toISOString(),
+        nextCreditId: 'soon',
+        ordinaryUsageAllowed: true,
+        credits: { hasCredits: true, unlimited: false, balance: '12.50' },
+    });
+
+    // Depleted workspace credits flip hasCredits to false.
+    const depleted = codex({
+        ...wham(window(10, 18000)),
+        credits: { has_credits: true, unlimited: true },
+        rate_limit_reached_type: 'workspace_owner_credits_depleted',
+    });
+    assert.equal(depleted?.credits?.hasCredits, false);
+    assert.equal(depleted?.credits?.unlimited, true);
+});
+
+test('N27: Claude supports model_scoped[], spend, extra_usage, and get_usage rate_limits wrapper', () => {
+    assert.deepEqual(claude({
+        rate_limits_available: true,
+        rate_limits: {
+            five_hour: { utilization: 10, resets_at: '2033-05-18T03:33:20Z' },
+            model_scoped: [
+                { display_name: 'Claude Sonnet 4.6', utilization: 45, resets_at: '2033-05-20T00:00:00Z' },
+                { display_name: 'New Tier', utilization: 12.5 },
+            ],
+            spend: {
+                enabled: true,
+                used: { amount_minor: 500, currency: 'USD', exponent: 2 },
+                limit: { amount_minor: 2000, currency: 'USD', exponent: 2 },
+            },
+        },
+    }), {
+        windows: [
+            bar('5-hour', 10, '2033-05-18T03:33:20.000Z'),
+            bar('7-day Sonnet', 45, '2033-05-20T00:00:00.000Z'),
+            bar('7-day New Tier', 12.5),
+            bar('Monthly spend', 25),
+        ],
+    });
+
+    // Disabled spend falls back to enabled extra_usage.
+    assert.deepEqual(claude({
+        spend: { enabled: false, used: { amount_minor: 500, currency: 'USD', exponent: 2 }, limit: { amount_minor: 1000, currency: 'USD', exponent: 2 } },
+        extra_usage: { is_enabled: true, used_credits: 30, monthly_limit: 120 },
+    }), { windows: [bar('Monthly spend', 25)] });
+
+    // extra_usage utilization fallback when amounts absent; disabled extra_usage is ignored.
+    assert.deepEqual(claude({
+        extra_usage: { is_enabled: true, utilization: 61.5 },
+    }), { windows: [bar('Monthly spend', 61.5)] });
+    assert.equal(claude({
+        extra_usage: { is_enabled: false, used_credits: 30, monthly_limit: 120 },
+    }), null);
+    assert.equal(claude({ rate_limits_available: false, rate_limits: { five_hour: { utilization: 10 } } }), null);
 });

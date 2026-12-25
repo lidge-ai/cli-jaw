@@ -90,15 +90,73 @@ test('string auth remains unchanged and undefined selection skips authenticate',
 });
 
 test('invalid initialize never reaches selector; selector failures retire before auth/setup', async t => {
-    for (const init of [{ ...initialize(), protocolVersion: 2 }, { ...initialize(), agentCapabilities: [] }]) {
+    for (const init of [{ ...initialize(), protocolVersion: 0 }, { ...initialize(), protocolVersion: -1 }, { ...initialize(), protocolVersion: '2' }, { ...initialize(), agentCapabilities: [] }]) {
         const f = fixture(t); let called = false;
         f.handlers.set('initialize', message => { f.reply(message, init); });
         await assert.rejects(f.session.start({ cwd: process.cwd(), authMethodId: () => { called = true; return 'cached_token'; } }));
         assert.equal(called, false); assert.equal(f.session.alive, false);
     }
+    const v2 = fixture(t);
+    v2.handlers.set('initialize', message => { v2.reply(message, { ...initialize(), protocolVersion: 2 }); });
+    await v2.session.start({ cwd: process.cwd(), authMethodId: 'cached_token' });
+    assert.equal(v2.session.idle, true);
     const f = fixture(t);
     await assert.rejects(f.session.start({ cwd: process.cwd(), authMethodId: () => { throw new Error('selector_failed'); } }), /selector_failed/);
     assert.deepEqual(f.writes.map(row => row.method), ['initialize']);
+});
+
+test('initializeMeta, cancelMeta and extension notifications dispatch safely without crashing', async t => {
+    const writes: Wire[] = [];
+    const notifications: Array<{ method: string; params: unknown }> = [];
+    const child = Object.assign(new EventEmitter(), { pid: 43099, exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null, stdout: new PassThrough(), stderr: new PassThrough(), stdin: new Writable() });
+    const send = (frame: unknown) => child.stdout.write(JSON.stringify(frame) + '\n');
+    const exit = () => {
+        if (child.exitCode !== null) return;
+        child.exitCode = 143; child.emit('exit', 143, null); child.emit('close', 143, null);
+    };
+    child.stdin = new Writable({ write(chunk, _encoding, callback) {
+        const message = JSON.parse(String(chunk)) as Wire;
+        writes.push(message);
+        if (message.method === 'initialize') send({ jsonrpc: '2.0', id: message.id, result: { ...initialize(), protocolVersion: 2 } });
+        else if (message.method === 'session/new') send({ jsonrpc: '2.0', id: message.id, result: setup() });
+        else if (message.method === 'session/cancel') {
+            const promptFrame = writes.find(w => w.method === 'session/prompt');
+            if (promptFrame) send({ jsonrpc: '2.0', id: promptFrame.id, result: { stopReason: 'cancelled' } });
+        }
+        callback();
+    } });
+    const session = new AcpSession(child as unknown as ChildProcessWithoutNullStreams, {
+        permissions: 'auto', promptTimeoutMs: 5_000, requestTimeoutMs: 1000, drainTimeoutMs: 50,
+        initializeMeta: { clientType: 'extension' },
+        cancelMeta: { cancelTrigger: 'ctrl_c' },
+        onExtensionNotification: (method, params) => {
+            notifications.push({ method, params });
+            if (method === '_x.ai/session_notification') throw new Error('observer_error_must_not_crash');
+        },
+        ownedProcessOptions: { terminateTree: () => queueMicrotask(exit) },
+    });
+    t.after(() => session.close());
+    await session.start({ cwd: process.cwd() });
+    assert.deepEqual(writes[0]!.params['_meta'], { clientType: 'extension' });
+    send({ jsonrpc: '2.0', method: '_x.ai/session/prompt_complete', params: { sessionId: 'native', stopReason: 'end_turn' } });
+    send({ jsonrpc: '2.0', method: 'x.ai/session/prompt_complete', params: { sessionId: 'native', stopReason: 'rate_limit' } });
+    send({ jsonrpc: '2.0', method: '_x.ai/session_notification', params: { sessionId: 'native', update: { sessionUpdate: 'turn_completed' } } });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(notifications.map(n => n.method), [
+        '_x.ai/session/prompt_complete',
+        'x.ai/session/prompt_complete',
+        '_x.ai/session_notification',
+    ]);
+    assert.equal(session.idle, true);
+    const owner: AcpTurnOwner = { binding: { runId: 'run', sessionId: 'chat', scope: 'scope', turnId: 'turn' },
+        isCurrent: () => true, emit: body => ({ version: 1, seq: 1, runId: 'run', sessionId: 'chat', scope: 'scope', turnId: 'turn', ...body }) };
+    const p = session.prompt([{ type: 'text', text: 'hi' }], owner, () => {});
+    await session.cancel();
+    await p;
+    assert.deepEqual(writes.find(w => w.method === 'session/cancel')?.params, {
+        sessionId: 'native', _meta: { cancelTrigger: 'ctrl_c' },
+    });
 });
 
 for (const load of [false, true]) test(`${load ? 'load' : 'new'} setup getter isolates nested data and preserves the original response`, async t => {

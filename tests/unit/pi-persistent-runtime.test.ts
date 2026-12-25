@@ -239,6 +239,29 @@ test('abort rejection propagates so the pool caller can fall back to kill', asyn
     delete process.env['PI_FAKE_ABORT_MODE'];
 });
 
+test('abort sends clear_queue immediately after abort so queued steers do not fire', async () => {
+    const session = spawnSession();
+    const sentTypes: string[] = [];
+    const stdin = session.child.stdin!;
+    const originalWrite = stdin.write.bind(stdin);
+    stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+        try {
+            const parsed = JSON.parse(String(chunk)) as { type?: string };
+            if (parsed.type) sentTypes.push(parsed.type);
+        } catch { /* ignore partial */ }
+        return (originalWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof stdin.write;
+    const admitted = promptAdmission(session);
+    const active = session.sendPrompt('LONG');
+    await admitted;
+    await session.abort();
+    await active;
+    const abortIdx = sentTypes.indexOf('abort');
+    assert.ok(abortIdx >= 0, 'abort command must be sent');
+    assert.equal(sentTypes[abortIdx + 1], 'clear_queue', 'clear_queue must immediately follow abort');
+    session.kill();
+});
+
 test('abort ignores an uncorrelated success response', async () => {
     process.env['PI_FAKE_ABORT_MODE'] = 'wrong-id';
     const session = spawnSession();

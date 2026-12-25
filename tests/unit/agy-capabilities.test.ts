@@ -107,3 +107,35 @@ test('AGY-CAP-007: detection parses help emitted on stderr', () => {
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('AGY-CAP-008: parses extended AGY CLI capability flags from --help', () => {
+    const help = [
+        'Usage of agy:',
+        '  -p                           Short alias for --print',
+        '  --conversation               Resume by ID',
+        '  --model                      Model for session',
+        '  --effort                     Reasoning effort',
+        '  --mode                       Execution mode',
+        '  --output-format              Output format',
+        '  --input-format               Input format',
+        '  --json-schema                JSON schema',
+        '  --disable-slash-commands     Disable slash commands',
+        '  --settings                   Session settings',
+    ].join('\n');
+    const caps = parseAgyHelp(help, '1.5.20');
+    assert.equal(caps.effort, true);
+    assert.equal(caps.mode, true);
+    assert.equal(caps.outputFormat, true);
+    assert.equal(caps.inputFormat, true);
+    assert.equal(caps.jsonSchema, true);
+    assert.equal(caps.disableSlashCommands, true);
+    assert.equal(caps.settings, true);
+
+    assert.equal(CURRENT_CAPS.effort, false);
+    assert.equal(CURRENT_CAPS.mode, false);
+    assert.equal(CURRENT_CAPS.outputFormat, false);
+    assert.equal(CURRENT_CAPS.inputFormat, false);
+    assert.equal(CURRENT_CAPS.jsonSchema, false);
+    assert.equal(CURRENT_CAPS.disableSlashCommands, false);
+    assert.equal(CURRENT_CAPS.settings, false);
+});

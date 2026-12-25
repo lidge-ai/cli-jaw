@@ -169,14 +169,23 @@ function effortChoice(config: AcpSelectConfig, effort: string): string {
         || effortValue(option.name) === normalized);
     if (matches.length > 1) throw new Error('acp_config_ambiguous_effort_value');
     const match = matches[0];
-    if (!match) {
-        // Switching transport leaves an invalid effort as easily as an invalid
-        // model: the observed Cursor ACP build offers low/medium/high/max, so a
-        // stored xhigh has no spelling here and died with a bare code (#657).
-        reportAdvertised('effort', config);
-        throw new Error('acp_config_unsupported_effort');
+    if (match) return match.value;
+    const trimmed = effort.trim();
+    if (trimmed.toLowerCase().endsWith('-fast')) {
+        const baseEffort = trimmed.slice(0, -'-fast'.length);
+        if (baseEffort) {
+            const baseNormalized = effortValue(baseEffort);
+            const baseMatches = config.options.filter(option => effortValue(option.value) === baseNormalized
+                || effortValue(option.name) === baseNormalized);
+            if (baseMatches.length > 1) throw new Error('acp_config_ambiguous_effort_value');
+            if (baseMatches[0]) return baseMatches[0].value;
+        }
     }
-    return match.value;
+    // Switching transport leaves an invalid effort as easily as an invalid
+    // model: the observed Cursor ACP build offers low/medium/high/max, so a
+    // stored xhigh has no spelling here and died with a bare code (#657).
+    reportAdvertised('effort', config);
+    throw new Error('acp_config_unsupported_effort');
 }
 
 function assertApplied(configs: ReadonlyArray<AcpSelectConfig>, kind: SelectionKind, value: string): void {

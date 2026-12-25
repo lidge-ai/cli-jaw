@@ -6,7 +6,13 @@ import { clearEmployeeSession, insertMessage } from '../../core/db.js';
 import { stripUndefined } from '../../core/strip-undefined.js';
 import { appendTraceEvent, finalizeTraceRun, stampTraceTool, startTraceRun } from '../../trace/store.js';
 import { loadCatalogEfforts, resolveCatalogPath, validateModelEffort } from '../codex-app-catalog.js';
-import { CodexAppClient, CodexSteerError, isRecoverableResumeError } from '../codex-app-client.js';
+import {
+    CodexAppClient,
+    CodexSteerError,
+    isActiveWriterConflictError,
+    isModelProviderMismatchError,
+    isRecoverableResumeError,
+} from '../codex-app-client.js';
 import { type CodexAppEventResult, applyCodexAppTextEvent, listenCodexAppTurnAdapter } from '../codex-app-events.js';
 import { CodexHostGenerationStaleError, acquireCodexAppLane, prepareCodexAppHost } from '../codex-host-pool.js';
 import { appendAssistantRawText, emitAgentTool } from '../events/helpers.js';
@@ -300,6 +306,7 @@ export function runCodexAppBackend(backendLocals: SpawnBackendLocals, backendHos
         });
 
         try {
+            let preservedThreadHistory = false;
             if (lease) {
                 ctx.sessionId = lease.threadId;
                 console.log(`[codex-app:pool] thread=${lease.threadId.slice(0, 12)}... reused=${lease.reused} resumed=${lease.resumedThread}`);
@@ -317,13 +324,32 @@ export function runCodexAppBackend(backendLocals: SpawnBackendLocals, backendHos
                 if (isResume && resumeSessionId) {
                     try {
                         await appClient.resumeThread(laneScope, resumeSessionId, threadOptions);
+                        preservedThreadHistory = true;
                         console.log(`[codex-app:session] resumeThread OK: ${resumeSessionId.slice(0, 12)}...`);
                     } catch (resumeErr: unknown) {
-                        const message = (resumeErr as Error).message || '';
-                        if (!isRecoverableResumeError(message)) throw resumeErr;
-                        console.warn(`[codex-app:session] resumeThread FAILED (recoverable): ${message} — starting new thread`);
-                        if (empSid && opts.agentId) clearEmployeeSession.run(opts.agentId);
-                        await appClient.startThread(laneScope, threadOptions);
+                        if (isModelProviderMismatchError(resumeErr) || isActiveWriterConflictError(resumeErr)) {
+                            const reason = isActiveWriterConflictError(resumeErr)
+                                ? 'active writer conflict'
+                                : 'model provider mismatch';
+                            console.warn(`[codex-app:session] resumeThread FAILED (${reason}) — attempting thread/fork to preserve history`);
+                            try {
+                                const forkedId = await appClient.forkThread(laneScope, resumeSessionId, threadOptions);
+                                preservedThreadHistory = true;
+                                console.log(`[codex-app:session] forkThread OK: ${forkedId.slice(0, 12)}...`);
+                            } catch (forkErr: unknown) {
+                                const forkMessage = (forkErr as Error).message || '';
+                                if (!isRecoverableResumeError(forkMessage)) throw forkErr;
+                                console.warn(`[codex-app:session] forkThread FAILED (recoverable): ${forkMessage} — starting new thread`);
+                                if (empSid && opts.agentId) clearEmployeeSession.run(opts.agentId);
+                                await appClient.startThread(laneScope, threadOptions);
+                            }
+                        } else {
+                            const message = (resumeErr as Error).message || '';
+                            if (!isRecoverableResumeError(message)) throw resumeErr;
+                            console.warn(`[codex-app:session] resumeThread FAILED (recoverable): ${message} — starting new thread`);
+                            if (empSid && opts.agentId) clearEmployeeSession.run(opts.agentId);
+                            await appClient.startThread(laneScope, threadOptions);
+                        }
                     }
                 } else {
                     await appClient.startThread(laneScope, threadOptions);
@@ -333,7 +359,7 @@ export function runCodexAppBackend(backendLocals: SpawnBackendLocals, backendHos
 
             const shouldPrependHistory = lease
                 ? !(lease.resumedThread || lease.reused)
-                : !(isResume && Boolean(resumeSessionId));
+                : !preservedThreadHistory;
             const codexAppPrompt = (shouldPrependHistory && historyBlock)
                 ? `${historyBlock}\n\n[User Message]\n${prompt}`
                 : prompt;

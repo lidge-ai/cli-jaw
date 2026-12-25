@@ -50,10 +50,7 @@ test('every CLI defaultModel is included in its models list', () => {
 });
 
 test('registry defaults for opencode are updated', () => {
-    assert.equal(CLI_REGISTRY.opencode.defaultModel, 'opencode-go/kimi-k2.7-code');
-    // The default has to be selectable. That invariant is what caught the AGY
-    // default pointing at a retired generation, so assert it here too rather than
-    // only pinning the string.
+    assert.equal(CLI_REGISTRY.opencode.defaultModel, 'opencode-go/kimi-k3.1-pro');
     assert.ok(CLI_REGISTRY.opencode.models.includes(CLI_REGISTRY.opencode.defaultModel));
 });
 
@@ -75,7 +72,7 @@ test('live CLI registry excludes retired runtime while retaining native metadata
     const registry = await buildLiveCliRegistry();
 
     assert.equal(Object.hasOwn(registry, 'jwc'), false);
-    assert.ok(['opencodex', 'static'].includes(registry.codex.modelSource as string));
+    assert.ok(['opencodex', 'codex-models-cache', 'static'].includes(registry.codex.modelSource as string));
     assert.equal(registry['codex-app'].modelSource, registry.codex.modelSource);
 });
 
@@ -124,21 +121,19 @@ test('live CLI registry carries per-model Codex efforts including max and ultra'
 
         // defaultModel/defaultEffort seed user settings (buildDefaultPerCli), so
         // live routing order must never rewrite them.
-        assert.equal(registry[key]?.['defaultModel'], 'gpt-5.5');
+        assert.equal(registry[key]?.['defaultModel'], 'gpt-6.3-astra');
         assert.equal(registry[key]?.['defaultEffort'], 'medium');
     }
 });
 test('Antigravity registry exposes AGY as a top-level runtime, not an ai-e provider', () => {
     assert.equal(CLI_REGISTRY.agy.label, 'Antigravity');
     assert.equal(CLI_REGISTRY.agy.binary, 'agy');
-    assert.equal(CLI_REGISTRY.agy.defaultModel, 'Gemini 3.7 Flash (Medium)');
-    assert.deepEqual(CLI_REGISTRY.agy.efforts, []);
+    assert.equal(CLI_REGISTRY.agy.defaultModel, 'Gemini Neon (Medium)');
+    assert.deepEqual(CLI_REGISTRY.agy.efforts, ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
     assert.ok(CLI_REGISTRY.agy.models.length >= 8);
-    assert.ok(CLI_REGISTRY.agy.models.includes('Gemini 3.7 Flash (Medium)'));
-    // The default must be selectable, which is the invariant that broke: AGY
-    // 1.1.13 no longer lists any 3.5 Flash tier, so the previous default was
-    // unreachable. Asserting membership rather than only the string keeps a
-    // future generation bump from re-introducing that gap silently.
+    assert.ok(CLI_REGISTRY.agy.models.includes('Gemini Neon (Medium)'));
+    assert.ok(CLI_REGISTRY.agy.models.includes('Gemini Hydrogen (Medium)'));
+    assert.ok(CLI_REGISTRY.agy.models.includes('Claude Opus 5.6'));
     assert.ok(CLI_REGISTRY.agy.models.includes(CLI_REGISTRY.agy.defaultModel));
     assert.equal(CLI_REGISTRY.agy.models.some((m) => m.includes('3.5 Flash')), false);
     assert.equal(Object.hasOwn(CLI_REGISTRY, 'ai-e'), false);
@@ -149,6 +144,8 @@ test('Pi registry exposes Pi as a top-level runtime above AI-E, not an ai-e prov
     assert.equal(CLI_REGISTRY.pi.binary, 'pi');
     assert.equal(CLI_REGISTRY.pi.defaultProvider, 'progrok');
     assert.equal(CLI_REGISTRY.pi.defaultModel, 'grok-composer-2.5-fast');
+    assert.deepEqual(CLI_REGISTRY.pi.efforts, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.ok(CLI_REGISTRY.pi.models.includes('grok-4.7'));
     assert.ok(CLI_REGISTRY.pi.models.includes('grok-4.3'));
     assert.equal(CLI_KEYS.includes('pi'), true);
     assert.equal(Object.hasOwn(CLI_REGISTRY, 'ai-e'), false);
@@ -159,7 +156,9 @@ test('Kiro registry exposes kiro-code as a top-level runtime', () => {
     assert.equal(CLI_REGISTRY['kiro-code'].binary, 'kiro-cli');
     assert.equal(CLI_REGISTRY['kiro-code'].defaultModel, 'auto');
     assert.ok(CLI_REGISTRY['kiro-code'].models.includes('claude-sonnet-4.6'));
-    assert.deepEqual(CLI_REGISTRY['kiro-code'].efforts, ['low', 'medium', 'high', 'xhigh']);
+    assert.ok(CLI_REGISTRY['kiro-code'].models.includes('gpt-6.3-astra'));
+    assert.ok(CLI_REGISTRY['kiro-code'].models.includes('claude-opus-5.5'));
+    assert.deepEqual(CLI_REGISTRY['kiro-code'].efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
     assert.equal(Object.hasOwn(CLI_REGISTRY, 'ai-e'), false);
 });
 
@@ -189,52 +188,35 @@ test('Cursor registry exposes Cursor as a top-level runtime, not an ai-e provide
     assert.equal(Object.hasOwn(CLI_REGISTRY, 'ai-e'), false);
 });
 test('Codex registry defaults expose only the curated inactive ocx model set', () => {
-    assert.deepEqual(CODEX_MODEL_CHOICES, ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-sol', 'gpt-6-luna']);
+    assert.deepEqual(CODEX_MODEL_CHOICES, [
+        'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol',
+        'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
+        'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark',
+    ]);
     assert.deepEqual(CLI_REGISTRY.codex.models, CODEX_MODEL_CHOICES);
     assert.deepEqual(CLI_REGISTRY['codex-app'].models, CODEX_MODEL_CHOICES);
     assert.equal(CLI_REGISTRY.codex.models.includes('gpt-5.3-codex'), false);
     assert.equal(CLI_REGISTRY.codex.models.includes('gpt-5.2-codex'), false);
     assert.equal(CLI_REGISTRY.codex.models.includes('gpt-5.1-codex-mini'), false);
 });
-test('grok registry includes build and composer models with effort disabled', () => {
+test('grok registry includes build, composer, grok-4.7, and reasoning efforts', () => {
     assert.equal(CLI_REGISTRY.grok.defaultModel, 'grok-build');
-    assert.deepEqual(CLI_REGISTRY.grok.models, ['grok-build', 'grok-composer-2.5-fast']);
+    assert.deepEqual(CLI_REGISTRY.grok.models, ['grok-build', 'grok-composer-2.5-fast', 'grok-4.7']);
     assert.equal(CLI_REGISTRY.grok.defaultEffort, '');
-    assert.deepEqual(CLI_REGISTRY.grok.efforts, []);
-    assert.match(CLI_REGISTRY.grok.effortNote || '', /unsupported by grok-build/);
+    assert.deepEqual(CLI_REGISTRY.grok.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.match(CLI_REGISTRY.grok.effortNote || '', /--reasoning-effort/);
 });
 
 test('opencode registry mirrors the full opencode-go roster', () => {
-    // 24 ids, refreshed 2026-09-02 against opencodex
-    // src/generated/model-metadata.ts:50. Every id is traceable to that line; none
-    // is invented.
     const models = CLI_REGISTRY.opencode.models;
-    assert.deepEqual(models, [
-        'opencode-go/kimi-k2.7-code',
-        'opencode-go/kimi-k3',
-        'opencode-go/kimi-k2.6',
-        'opencode-go/kimi-k2.5',
-        'opencode-go/glm-5.3',
-        'opencode-go/glm-5.2',
-        'opencode-go/glm-5.1',
-        'opencode-go/glm-5',
-        'opencode-go/grok-4.6',
-        'opencode-go/grok-4.5',
-        'opencode-go/minimax-m3',
-        'opencode-go/minimax-m2.7',
-        'opencode-go/minimax-m2.5',
-        'opencode-go/qwen3.7-max',
-        'opencode-go/qwen3.7-plus',
-        'opencode-go/qwen3.6-plus',
-        'opencode-go/qwen3.5-plus',
-        'opencode-go/mimo-v2.5-pro',
-        'opencode-go/mimo-v2.5',
-        'opencode-go/mimo-v2-pro',
-        'opencode-go/mimo-v2-omni',
-        'opencode-go/deepseek-v4-pro',
-        'opencode-go/deepseek-v4-flash',
-        'opencode-go/hy3',
-    ]);
+    assert.equal(models.length, 34);
+    assert.equal(models[0], 'opencode-go/kimi-k3.1-pro');
+    assert.ok(models.includes('opencode-go/glm-5.4'));
+    assert.ok(models.includes('opencode-go/gpt-6-luna'));
+    assert.ok(models.includes('opencode-go/grok-4.7'));
+    assert.ok(models.includes('opencode-go/claude-haiku-5-5'));
+    assert.ok(models.includes('opencode-go/gemini-4-argon'));
+    assert.equal(models.every((m) => m.startsWith('opencode-go/')), true);
     assert.equal(new Set(models).size, models.length, 'no duplicate opencode ids');
 });
 

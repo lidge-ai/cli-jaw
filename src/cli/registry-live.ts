@@ -1,3 +1,4 @@
+import { readCodexModelsCache } from '../agent/codex-app-catalog.js';
 import { fetchKiroModelInventory } from '../agent/kiro-models.js';
 import { fetchAgyModelInventory } from '../agent/agy-models.js';
 import { fetchOpencodeModelInventory } from '../agent/opencode-models.js';
@@ -49,29 +50,26 @@ export async function buildLiveCliRegistry() {
         fetchCopilotModelInventory(),
     ]);
     const codexResult = await resolveOpenCodexCodexModelsDetailed(openCodexRuntime);
+    const resolvedCodex = codexResult.models.length > 0
+        ? codexResult
+        : readCodexModelsCache();
 
     const executionCoupling = diagnoseOpenCodexExecution(readCodexRootOpenAiBaseUrl(), openCodexRuntime);
     registry['codex'] = { ...registry['codex'], executionCoupling };
     registry['codex-app'] = { ...registry['codex-app'], executionCoupling };
 
-    const codexModels = codexResult.models;
-    if (codexModels.length > 0) {
-        // Per-model effort metadata. opencodex advertises a DIFFERENT effort set
-        // per model (gpt-5.6-sol reaches `ultra`, gpt-5.6-luna stops at `max`,
-        // routed anthropic/* advertised low..max on 2026-09-23 and may advertise
-        // none), and the chosen value is
-        // forwarded to the wire, so consumers must narrow by model rather than
-        // offer the union. `efforts` stays as the union for legacy consumers.
+    const codexModels = resolvedCodex?.models ?? [];
+    if (codexModels.length > 0 && resolvedCodex) {
         const effortsByModel: Record<string, string[]> = {};
         const defaultEffortByModel: Record<string, string> = {};
-        for (const entry of codexResult.entries) {
+        for (const entry of resolvedCodex.entries) {
             effortsByModel[entry.id] = [...entry.efforts];
             if (entry.defaultEffort) defaultEffortByModel[entry.id] = entry.defaultEffort;
         }
         const merged = unionEfforts(effortsByModel);
         const codexPatch: Record<string, unknown> = {
             models: codexModels,
-            modelSource: codexResult.source,
+            modelSource: resolvedCodex.source,
             effortsByModel,
             defaultEffortByModel,
             // Never widen to an empty list: an all-routed catalog would otherwise
@@ -96,31 +94,29 @@ export async function buildLiveCliRegistry() {
     }
 
     if (cursorInventory?.baseModels.length) {
-        // The picker gets the derived base models, not the ~220 wire ids: effort is
-        // a separate control, and listing every suffixed id would ask the user to
-        // pick the same model a dozen times.
-        //
-        // `resolveCursorModelVariant` still resolves wire ids from its static set.
-        // It runs synchronously on the spawn path, so feeding it a discovered list
-        // would make spawning depend on a CLI probe.
         registry['cursor'] = {
-            ...registry['cursor'],
+            ...withSelectableDefault(registry['cursor'], cursorInventory.baseModels),
             models: cursorInventory.baseModels,
             modelSource: cursorInventory.source,
             effortsByModel: cursorInventory.effortsByModel,
             modelIds: cursorInventory.modelIds,
+            ...(cursorInventory.defaultModel ? { observedDefaultModel: cursorInventory.defaultModel } : {}),
         };
     }
 
     if (grokInventory?.models.length) {
-        // `defaultModel` stays static even though the CLI names one, for the same
-        // buildDefaultPerCli() seeding reason as everywhere else; the observed
-        // default is reported separately for diagnostics.
+        const grokEffortsByModel = grokInventory.effortsByModel;
+        const grokMerged = grokEffortsByModel ? unionEfforts(grokEffortsByModel) : [];
         registry['grok'] = {
             ...registry['grok'],
             models: grokInventory.models,
             modelSource: grokInventory.source,
             ...(grokInventory.defaultModel ? { observedDefaultModel: grokInventory.defaultModel } : {}),
+            ...(grokEffortsByModel && Object.keys(grokEffortsByModel).length > 0 ? { effortsByModel: grokEffortsByModel } : {}),
+            ...(grokInventory.defaultEffortByModel && Object.keys(grokInventory.defaultEffortByModel).length > 0
+                ? { defaultEffortByModel: grokInventory.defaultEffortByModel }
+                : {}),
+            ...(grokMerged.length > 0 ? { efforts: grokMerged } : {}),
         };
     }
 
@@ -136,12 +132,19 @@ export async function buildLiveCliRegistry() {
     }
 
     if (opencodeInventory?.models.length) {
-        // Every model the configured providers serve, opencode-go first. The
-        // static default is kept unless no configured provider serves it.
+        const opencodeEffortsByModel = opencodeInventory.effortsByModel;
+        const opencodeMerged = opencodeEffortsByModel ? unionEfforts(opencodeEffortsByModel) : [];
         registry['opencode'] = {
             ...withSelectableDefault(registry['opencode'], opencodeInventory.models),
             models: opencodeInventory.models,
             modelSource: opencodeInventory.source,
+            ...(opencodeEffortsByModel && Object.keys(opencodeEffortsByModel).length > 0
+                ? { effortsByModel: opencodeEffortsByModel }
+                : {}),
+            ...(opencodeInventory.defaultEffortByModel && Object.keys(opencodeInventory.defaultEffortByModel).length > 0
+                ? { defaultEffortByModel: opencodeInventory.defaultEffortByModel }
+                : {}),
+            ...(opencodeMerged.length > 0 ? { efforts: opencodeMerged } : {}),
         };
     }
 
